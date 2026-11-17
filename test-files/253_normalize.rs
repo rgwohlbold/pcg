@@ -4,17 +4,17 @@
 // --- Opaque types in body locals ---
 
 fn make_closure_ref<'a>(x: &'a mut i32) -> impl FnOnce() -> &'a mut i32 {
-    // PCG: bb0[0] post_main: Add Edge x before bb0[0]:PostOperands↓'?6 -> RETURN↓'?5
+    // PCG: bb0[0] post_main: Add Edge aggregate {x before bb0[0]:PostOperands↓'?6} -> RETURN↓'?5
     move || x
 }
 
 fn make_closure_generic<T>(x: T) -> impl FnOnce() -> T {
-    // PCG: bb0[0] post_main: Add Edge x before bb0[0]:PostOperands↓RegionsIn(T) -> RETURN↓RegionsIn(T)
+    // PCG: bb0[0] post_main: Add Edge aggregate {x before bb0[0]:PostOperands↓RegionsIn(T)} -> RETURN↓RegionsIn(T)
     move || x
 }
 
 fn nested_opaque<T: std::fmt::Debug>(x: T) -> Option<impl std::fmt::Debug> {
-    // PCG: bb0[2] post_main: Add Edge _2 before bb0[2]:PostOperands↓RegionsIn(T) -> RETURN↓RegionsIn(T)
+    // PCG: bb0[2] post_main: Add Edge aggregate {_2 before bb0[2]:PostOperands↓RegionsIn(T)} -> RETURN↓RegionsIn(T)
     Some(x)
 }
 
