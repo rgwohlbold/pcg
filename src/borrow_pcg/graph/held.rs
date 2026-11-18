@@ -5,11 +5,10 @@ use crate::{
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
-            borrow_flow::{BorrowFlowEdgeKind, OperandType, private::FutureEdgeKind},
-            kind::{BorrowPcgEdgeKind, BorrowPcgEdgeType},
+            borrow_flow::{BorrowFlowEdgeKind, OperandType},
+            kind::BorrowPcgEdgeKind,
         },
-        edge_data::{EdgeData, LabelNodePredicate, NodeReplacement},
-        has_pcs_elem::{LabelNodeContext, SourceOrTarget},
+        edge_data::{EdgeData, NodeReplacement},
         region_projection::{
             LifetimeProjection, LifetimeProjectionLabel, LocalLifetimeProjection,
             PcgLifetimeProjectionBase,
@@ -33,12 +32,6 @@ pub(crate) trait HeldEdgeUpdate<'tcx, Ctxt, P, VC>: Sized {
     fn on_rename(
         graph: &mut BorrowsGraph<'tcx, Self, VC>,
         replacements: &HashSet<NodeReplacement<'tcx, P>>,
-        ctxt: Ctxt,
-    );
-    fn on_label_lp(
-        graph: &mut BorrowsGraph<'tcx, Self, VC>,
-        predicate: &LabelNodePredicate<'tcx, P>,
-        label: Option<LifetimeProjectionLabel>,
         ctxt: Ctxt,
     );
 }
@@ -90,15 +83,6 @@ impl<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>
         ctxt: Ctxt,
     ) {
         graph.rename_held(replacements, ctxt);
-    }
-
-    fn on_label_lp(
-        graph: &mut BorrowsGraph<'tcx, Self, ValidityConditions>,
-        predicate: &LabelNodePredicate<'tcx, Place<'tcx>>,
-        label: Option<LifetimeProjectionLabel>,
-        ctxt: Ctxt,
-    ) {
-        graph.label_held_projections(predicate, label, ctxt);
     }
 }
 
@@ -252,66 +236,6 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         }
     }
 
-    pub(crate) fn label_held_projections<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
-        &mut self,
-        predicate: &LabelNodePredicate<'tcx, Place<'tcx>>,
-        label: Option<LifetimeProjectionLabel>,
-        ctxt: Ctxt,
-    ) where
-        'tcx: 'a,
-    {
-        let mut replacements: HashSet<NodeReplacement<'tcx, Place<'tcx>>> = HashSet::default();
-        let default_ctx = LabelNodeContext::new(
-            SourceOrTarget::Target,
-            BorrowPcgEdgeType::BorrowFlow {
-                future_edge_kind: None,
-            },
-        );
-        for &lp in self.held.keys() {
-            if predicate.applies_to(lp.into(), default_ctx) {
-                let to = lp.with_label(label, ctxt);
-                if to != lp {
-                    replacements.insert(NodeReplacement::new(lp.into(), to.into()));
-                }
-            }
-        }
-        if label.is_none() {
-            for kind in self.edges.keys() {
-                let (target, edge_ctx) = match kind {
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if let BorrowFlowEdgeKind::Future(
-                            fk @ (FutureEdgeKind::FromExpansion | FutureEdgeKind::FromBorrow),
-                        ) = flow.kind() =>
-                    {
-                        (
-                            Some(flow.short()),
-                            LabelNodeContext::new(
-                                SourceOrTarget::Target,
-                                BorrowPcgEdgeType::BorrowFlow {
-                                    future_edge_kind: Some(fk),
-                                },
-                            ),
-                        )
-                    }
-                    BorrowPcgEdgeKind::Aggregate(aggregate) => (
-                        Some(aggregate.target()),
-                        LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Aggregate),
-                    ),
-                    _ => (None, default_ctx),
-                };
-                if let Some(to) = target
-                    && to.label().is_none()
-                {
-                    let from = to.with_label(Some(LifetimeProjectionLabel::Future), ctxt);
-                    if predicate.applies_to(from.into(), edge_ctx) {
-                        replacements.insert(NodeReplacement::new(from.into(), to.into()));
-                    }
-                }
-            }
-        }
-        self.rename_held(&replacements, ctxt);
-    }
-
     pub(crate) fn rename_held<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
         &mut self,
         replacements: &HashSet<NodeReplacement<'tcx, Place<'tcx>>>,
@@ -325,7 +249,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
 
         for replacement in replacements {
             let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
-                (replacement.from, replacement.to)
+                (replacement.from(), replacement.to())
             else {
                 continue;
             };
@@ -357,12 +281,8 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 match kind {
                     BorrowPcgEdgeKind::BorrowFlow(flow)
                         if flow.short() == to
-                            && matches!(
-                                flow.kind(),
-                                BorrowFlowEdgeKind::Future(
-                                    FutureEdgeKind::FromExpansion | FutureEdgeKind::FromBorrow
-                                )
-                            ) =>
+                            && (flow.kind().is_future_from_expansion()
+                                || flow.kind().is_future_from_borrow()) =>
                     {
                         if let Some(src) = to_local_lp(flow.long()) {
                             consumed_sources.push(src);
@@ -484,9 +404,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                         self.insert_held(flow.short(), vc.clone(), ctxt);
                     }
                 }
-                BorrowFlowEdgeKind::Future(FutureEdgeKind::FromBorrow)
-                    if !flow.short().is_future() =>
-                {
+                kind if kind.is_future_from_borrow() && !flow.short().is_future() => {
                     if let Some(src) = to_local_lp(flow.long()) {
                         self.remove_held(src);
                     }
