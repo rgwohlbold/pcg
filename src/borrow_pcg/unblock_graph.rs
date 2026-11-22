@@ -3,7 +3,11 @@ use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::{
-    borrow_pcg::borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+    borrow_pcg::{
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+        borrow_pcg_expansion::BorrowPcgExpansion,
+        edge::{aggregate::AggregateEdge, kind::BorrowPcgEdgeKind},
+    },
     error::PcgInternalError,
     utils::{HasBorrowCheckerCtxt, data_structures::HashSet},
 };
@@ -24,28 +28,27 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
     _marker: PhantomData<&'tcx ()>,
 }
 
-/// An action that removes an edge from the Borrow PCG
+/// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    pub(super) edge: Edge,
-    semantics: PermissionSemantics,
-    _marker: PhantomData<&'tcx ()>,
+pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
+    /// Removes the edge, with what that does with permissions.
+    RemoveEdge(Edge, PermissionSemantics),
+    /// Adds the edge: the aggregate edge that puts a lifetime projection back
+    /// together from the nodes of its expansion once the expansion is
+    /// removed, as collapsing an owned place does.
+    AddEdge(Edge, PhantomData<&'tcx ()>),
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
     pub fn new(edge: Edge, semantics: PermissionSemantics) -> Self {
-        Self {
-            edge,
-            semantics,
-            _marker: PhantomData,
-        }
+        Self::RemoveEdge(edge, semantics)
     }
+
+    /// The edge the action removes or adds.
     pub fn edge(&self) -> &Edge {
-        &self.edge
-    }
-    /// What the removal of the edge does with permissions.
-    pub fn semantics(&self) -> PermissionSemantics {
-        self.semantics
+        match self {
+            Self::RemoveEdge(edge, _) | Self::AddEdge(edge, _) => edge,
+        }
     }
 }
 
@@ -72,9 +75,15 @@ impl<'tcx> UnblockGraph<'tcx> {
             };
             for edge in &edges {
                 if should_kill_edge(edge) {
+                    // An earlier version gets its permissions back by the
+                    // aggregate edge of `reassembly`.
                     let semantics =
-                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Ignore);
                     actions.push(BorrowPcgUnblockAction::new(edge.clone(), semantics));
+                    actions.extend(
+                        Self::reassembly(edge)
+                            .map(|edge| BorrowPcgUnblockAction::AddEdge(edge, PhantomData)),
+                    );
                     to_keep.remove(edge);
                 }
             }
@@ -86,6 +95,32 @@ impl<'tcx> UnblockGraph<'tcx> {
             edges = to_keep;
         }
         Ok(actions)
+    }
+
+    /// For the removal of an expansion of a lifetime projection into the
+    /// lifetime projections of all parts of its place, the aggregate edge
+    /// from those into the expanded one. An expansion into some of the parts
+    /// (e.g. an element of an array) is left out: the rest of the place is
+    /// in none of them.
+    fn reassembly(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+            expansion,
+        )) = edge.kind()
+        else {
+            return None;
+        };
+        if expansion.guide.is_some_and(|guide| guide.is_partial()) {
+            return None;
+        }
+        let sources = expansion
+            .expansion
+            .iter()
+            .map(|node| ((*node).into(), None))
+            .collect();
+        Some(BorrowPcgEdge::new(
+            AggregateEdge::new(sources, None, expansion.base).into(),
+            edge.conditions().clone(),
+        ))
     }
 }
 
