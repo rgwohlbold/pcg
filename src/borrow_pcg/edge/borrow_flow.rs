@@ -38,6 +38,19 @@ pub struct BorrowFlowEdge<'tcx, P = Place<'tcx>> {
     pub(crate) kind: BorrowFlowEdgeKind<'tcx>,
 }
 
+impl BorrowFlowEdgeKind<'_> {
+    /// Whether the edge is of the form `y|'a -> x|'a at FUTURE` for a borrow
+    /// `y = &mut x`: once the future node becomes current, it holds what the
+    /// borrower holds at that point.
+    #[must_use]
+    pub fn is_future_from_borrow(&self) -> bool {
+        matches!(
+            self,
+            BorrowFlowEdgeKind::Future(private::FutureEdgeKind::FromBorrow)
+        )
+    }
+}
+
 impl<P> BorrowFlowEdge<'_, P> {
     pub(crate) fn future_edge_kind(self) -> Option<private::FutureEdgeKind> {
         if let BorrowFlowEdgeKind::Future(future_edge_kind) = self.kind {
