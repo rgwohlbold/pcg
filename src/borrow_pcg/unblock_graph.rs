@@ -5,7 +5,7 @@ use crate::{
     borrow_pcg::{
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
         borrow_pcg_expansion::BorrowPcgExpansion,
-        edge::kind::BorrowPcgEdgeKind,
+        edge::{aggregate::AggregateEdge, kind::BorrowPcgEdgeKind},
     },
     error::PcgInternalError,
     utils::{HasBorrowCheckerCtxt, data_structures::HashSet},
@@ -27,10 +27,14 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
     _marker: PhantomData<&'tcx ()>,
 }
 
-/// An action in an [`UnblockGraph`].
+/// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
     RemoveEdge(Edge, PhantomData<&'tcx ()>),
+    /// Adds the edge: the aggregate edge that puts a lifetime projection back
+    /// together from the nodes of its expansion once the expansion is
+    /// removed, as collapsing an owned place does.
+    AddEdge(Edge, PhantomData<&'tcx ()>),
     FoldLifetimeProjection(Edge),
     UnfoldLifetimeProjection(Edge),
 }
@@ -39,9 +43,12 @@ impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
     pub fn new(edge: Edge) -> Self {
         Self::RemoveEdge(edge, PhantomData)
     }
+
+    /// The edge the action removes or adds.
     pub fn edge(&self) -> &Edge {
         match self {
             Self::RemoveEdge(edge, _)
+            | Self::AddEdge(edge, _)
             | Self::FoldLifetimeProjection(edge)
             | Self::UnfoldLifetimeProjection(edge) => edge,
         }
@@ -89,6 +96,15 @@ impl<'tcx> UnblockGraph<'tcx> {
                         _ => {}
                     }
                     actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                    for added in Self::reassembly(edge) {
+                        actions.push(BorrowPcgUnblockAction::AddEdge(added.clone(), PhantomData));
+                        if matches!(
+                            added.kind(),
+                            BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future()
+                        ) {
+                            actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(added));
+                        }
+                    }
                     to_keep.remove(edge);
                 }
             }
@@ -100,6 +116,32 @@ impl<'tcx> UnblockGraph<'tcx> {
             edges = to_keep;
         }
         Ok(actions)
+    }
+
+    /// For the removal of an expansion of a lifetime projection into the
+    /// lifetime projections of all parts of its place, the aggregate edge
+    /// from those into the expanded one. An expansion into some of the parts
+    /// (e.g. an element of an array) is left out: the rest of the place is
+    /// in none of them.
+    fn reassembly(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+            expansion,
+        )) = edge.kind()
+        else {
+            return None;
+        };
+        if expansion.guide.is_some_and(|guide| guide.is_partial()) {
+            return None;
+        }
+        let sources = expansion
+            .expansion
+            .iter()
+            .map(|node| ((*node).into(), None))
+            .collect();
+        Some(BorrowPcgEdge::new(
+            AggregateEdge::new(sources, None, expansion.base).into(),
+            edge.conditions().clone(),
+        ))
     }
 }
 
