@@ -5,9 +5,11 @@ struct Pair<'b> {
 
 fn set<'a, 'b>(x: &'a mut Pair<'b>) {
     // Packing `x` after `*x.f = 1` removes the expansion of `*x`'s lifetime
-    // projection once, not a second time under its relabelled name.
-    // PCG: bb0[1] pre_operands: Remove Edge {*x↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6, (*x).g↓'?6}
-    // ~PCG: bb0[1] pre_operands: Remove Edge {*x before bb0[1]:PreOperands↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6 before bb0[1]:PreOperands, (*x).g↓'?6 before bb0[1]:PreOperands}
+    // projection once. What the caller is still owed through `x` stays until
+    // `x` is packed, so the expansion is removed under its relabelled name, not
+    // a second time under its old one.
+    // PCG: bb0[1] pre_operands: Remove Edge {*x before bb0[1]:PreOperands↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6 before bb0[1]:PreOperands, (*x).g↓'?6 before bb0[1]:PreOperands}
+    // ~PCG: bb0[1] pre_operands: Remove Edge {*x↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6, (*x).g↓'?6}
     *x.f = 1;
 }
 
