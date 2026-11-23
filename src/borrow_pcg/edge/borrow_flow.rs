@@ -146,6 +146,12 @@ where
         if short_matches {
             changed |= self.target.label_lifetime_projection(label);
         }
+        // Relabelling one end can make it the other, e.g. when a labelled
+        // projection and its future node both become current: the edge then
+        // connects a node to itself and records nothing.
+        if self.source == self.target.rebase() {
+            return LabelLifetimeProjectionResult::ShouldCollapse;
+        }
         self.assert_validity(ctxt);
         changed
     }
