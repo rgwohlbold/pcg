@@ -21,7 +21,7 @@ fn overwrite_lent_through_shared_reborrow<'a>(x: &mut &'a u32) {
 
 // The same for an owned place.
 fn overwrite_owned_lent_through_shared_reborrow<'a>(mut x: &'a u32) -> &'a u32 {
-    // PCG: bb0[12] pre_main: Restore capability W to x
+    // PCG: bb0[6] pre_operands: Restore capability E to x
     let r = &mut x;
     let t: &'a u32 = &**r;
     x = t;
