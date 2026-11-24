@@ -147,3 +147,46 @@ pub(crate) fn deeply_normalize<'tcx, T: TypeFoldable<ty::TyCtxt<'tcx>>>(
         .at(&cause, param_env)
         .deeply_normalize(value, &mut *fulfill_cx)
 }
+
+/// `value` with its opaque types replaced by their hidden types, keeping its
+/// regions, as normalizing after analysis does. This is all that the types of
+/// a MIR body need: rustc has already normalized their associated types.
+pub fn normalize_opaque_types<'tcx, T: TypeFoldable<ty::TyCtxt<'tcx>>>(
+    tcx: ty::TyCtxt<'tcx>,
+    value: T,
+) -> T {
+    value.fold_with(&mut ty::BottomUpFolder {
+        tcx,
+        ty_op: |t: ty::Ty<'tcx>| match opaque_type(t) {
+            Some((def_id, args)) => tcx.try_expand_impl_trait_type(def_id, args).unwrap_or(t),
+            None => t,
+        },
+        lt_op: |r| r,
+        ct_op: |c| c,
+    })
+}
+
+/// The definition and arguments of `ty` if it is an opaque type.
+#[rustversion::since(2026-08-04)]
+fn opaque_type(ty: ty::Ty<'_>) -> Option<(DefId, ty::GenericArgsRef<'_>)> {
+    match *ty.kind() {
+        ty::Alias(
+            _,
+            ty::AliasTy {
+                kind: ty::Opaque { def_id },
+                args,
+                ..
+            },
+        ) => Some((def_id, args)),
+        _ => None,
+    }
+}
+
+/// The definition and arguments of `ty` if it is an opaque type.
+#[rustversion::before(2026-08-04)]
+fn opaque_type(ty: ty::Ty<'_>) -> Option<(DefId, ty::GenericArgsRef<'_>)> {
+    match *ty.kind() {
+        ty::Alias(ty::Opaque, ty::AliasTy { def_id, args, .. }) => Some((def_id, args)),
+        _ => None,
+    }
+}
