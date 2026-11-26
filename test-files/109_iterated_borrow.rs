@@ -6,10 +6,11 @@ fn test(b: bool) {
     let y : &mut (&mut T) = &mut x; // y -> x -> t
     let test_y = y; // test_y -> x -> t
     // text_y should be dead, x should become accessible
-    // x -> t, and the snapshot of x's lifetime projection taken when `y`
-    // borrowed `x` is merged back into it
-    // PCG: bb0[20] post_main: borrow: x = &mut  (*_4) before bb0[9]:PreMain
-    // ~PCG: bb0[20] post_main: x↓'?6 before bb0[12]:PostMain -> x↓'?6
+    // x -> t. The snapshot of x's lifetime projection taken when `y`
+    // borrowed `x` is not merged back: the temporary `&mut x` that `y`
+    // reborrows ends its storage while `y` is still used, and its future node
+    // stays, so the snapshot still flows through it to `x`.
+    // PCG: bb0[20] post_main: x↓'?6 before bb0[12]:PostMain -> x↓'?6
     let test_x = x; // test_x -> t
     // test_x should be dead,
     let test_t = t;
