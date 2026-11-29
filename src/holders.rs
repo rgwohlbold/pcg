@@ -363,6 +363,21 @@ fn strip_loop_labels<'tcx>(
     }
 }
 
+/// The node with its place's label removed.
+fn strip_place_label(n: Node<'_>) -> Node<'_> {
+    match n {
+        PcgNode::Place(p) => PcgNode::Place(MaybeLabelledPlace::Current(p.place())),
+        PcgNode::LifetimeProjection(mut lp) => {
+            if let PlaceOrConst::Place(MaybeRemotePlace::Local(p)) = lp.base {
+                lp.base = PlaceOrConst::Place(MaybeRemotePlace::Local(
+                    MaybeLabelledPlace::Current(p.place()),
+                ));
+            }
+            PcgNode::LifetimeProjection(lp)
+        }
+    }
+}
+
 /// Whether the node is a lifetime projection of a labelled place.
 fn has_labelled_base(n: Node<'_>) -> bool {
     matches!(
@@ -437,22 +452,72 @@ impl<'tcx> Graph<'tcx> {
         ctxt: CompilerCtxt<'_, 'tcx>,
     ) -> Self {
         let body = ctxt.body();
+        // The blocks from which `from` can be reached: a branch choice of an
+        // edge that leads only elsewhere is not on a path to `from`, also
+        // where the join of the paths into `from` no longer records the
+        // choice.
+        let mut reaching: HashSet<BasicBlock> = HashSet::from([from]);
+        let mut todo = vec![from];
+        while let Some(block) = todo.pop() {
+            for pred in &body.basic_blocks.predecessors()[block] {
+                if reaching.insert(*pred) {
+                    todo.push(*pred);
+                }
+            }
+        }
         let valid = |conditions: &ValidityConditions| {
             conditions.all_branch_choices().all(|choice| {
                 let chosen = choice.successors(body);
                 if choice.from() == from {
                     return chosen.contains(&to);
                 }
+                if !chosen.iter().any(|s| reaching.contains(s)) {
+                    return false;
+                }
                 path.all_branch_choices()
                     .find(|taken| taken.from() == choice.from())
                     .is_none_or(|taken| taken.successors(body).iter().any(|s| chosen.contains(s)))
             })
+        };
+        // A join labels the places whose versions differ between the paths
+        // into it after the predecessor of each version. Such a node is on a
+        // path through that predecessor only, and on the edge from it, it is
+        // the place's current version.
+        let join_label = |n: Node<'tcx>| {
+            match n {
+                PcgNode::Place(p) => p.location(),
+                PcgNode::LifetimeProjection(lp) => match lp.base {
+                    PlaceOrConst::Place(MaybeRemotePlace::Local(p)) => p.location(),
+                    _ => None,
+                },
+            }
+            .and_then(|location| match location {
+                SnapshotLocation::After(b) => Some(b),
+                _ => None,
+            })
+        };
+        let on_path = |e: &Edge<'tcx>| {
+            e.nodes()
+                .all(|n| join_label(n).is_none_or(|b| reaching.contains(&b)))
+        };
+        let current = |n: Node<'tcx>| {
+            if join_label(n) == Some(from) {
+                strip_place_label(n)
+            } else {
+                n
+            }
         };
         Graph {
             edges: graph
                 .edges()
                 .filter(|e| valid(e.conditions))
                 .map(|e| Edge::new(e.kind(), ctxt))
+                .filter(on_path)
+                .map(|e| Edge {
+                    class: e.class,
+                    sources: e.sources.iter().map(|n| current(*n)).collect(),
+                    targets: e.targets.iter().map(|n| current(*n)).collect(),
+                })
                 .collect(),
             without_value,
         }
