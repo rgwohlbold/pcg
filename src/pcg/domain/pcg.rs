@@ -5,12 +5,14 @@ use crate::{
     DebugLines,
     action::{AppliedActions, BorrowPcgAction, OwnedPcgAction, PcgActions},
     borrow_pcg::{
+        action::BorrowPcgActionKind,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
-        edge_data::LabelNodePredicate,
+        edge_data::{LabelEdgeLifetimeProjections, LabelNodePredicate, NodeReplacement},
         graph::{BorrowsGraph, join::JoinBorrowsArgs},
         region_projection::LifetimeProjection,
+        region_projection::LifetimeProjectionLabel,
         state::{BorrowStateMutRef, BorrowStateRef, BorrowsState, BorrowsStateLike},
     },
     borrows_imgcat_debug,
@@ -35,6 +37,12 @@ use crate::{
 
 #[cfg(feature = "visualization")]
 use crate::visualization::{dot_graph::DotGraph, generate_pcg_dot_graph};
+
+/// A step of a back edge towards the loop head's graph.
+pub(crate) enum BackEdgeStep<'tcx> {
+    Remove(BorrowPcgEdge<'tcx>),
+    Unlabel(LifetimeProjection<'tcx, MaybeLabelledPlace<'tcx>>),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pcg<
@@ -452,14 +460,31 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             // lead to the loop head's graph: e.g. what a borrow that lasts
             // until the end of the iteration holds is given back.
             if is_back_edge {
-                for edge in slf.extra_edges(target.borrow.graph(), &removed_views, ctxt) {
-                    actions.push(
-                        BorrowPcgAction::remove_edge(
+                for step in slf.extra_edges(target.borrow.graph(), &removed_views, ctxt) {
+                    actions.push(match step {
+                        BackEdgeStep::Remove(edge) => BorrowPcgAction::remove_edge(
                             edge,
                             "bridge: an edge the loop head does not have",
                         )
                         .into(),
-                    );
+                        BackEdgeStep::Unlabel(projection) => {
+                            let mut action = BorrowPcgAction::remove_lifetime_projection_label(
+                                projection,
+                                "bridge: the iteration's version of a projection is the loop head's",
+                            );
+                            if let BorrowPcgActionKind::LabelLifetimeProjection(label) =
+                                &mut action.kind
+                            {
+                                label.set_renamed(vec![NodeReplacement::new(
+                                    PcgNode::LifetimeProjection(projection.rebase()),
+                                    PcgNode::LifetimeProjection(
+                                        projection.with_label(None, ctxt.bc_ctxt()).rebase(),
+                                    ),
+                                )]);
+                            }
+                            action.into()
+                        }
+                    });
                 }
             }
         } else {
@@ -479,13 +504,17 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
     /// The edges of `self` that `graph` lacks, other than `removed`, in an
     /// order in which each can be removed: an edge only once no remaining
     /// edge blocks its targets. An edge whose targets an edge that `graph`
-    /// has blocks is kept.
+    /// has blocks is kept. An edge that `graph` has once the location labels
+    /// of its lifetime projections are removed is not removed: those are the
+    /// iteration's versions of the loop head's projections, which become the
+    /// loop head's versions once nothing blocks them (e.g. a projection that
+    /// a reborrow in the iteration labelled).
     pub(crate) fn extra_edges(
         &self,
         graph: &BorrowsGraph<'tcx>,
         removed: &[BorrowPcgEdgeKind<'tcx>],
         ctxt: impl DataflowCtxt<'a, 'tcx>,
-    ) -> Vec<BorrowPcgEdge<'tcx>> {
+    ) -> Vec<BackEdgeStep<'tcx>> {
         let own = self.borrow.graph();
         let mut remaining = own
             .edges()
@@ -507,7 +536,86 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             let Some(index) = leaf else {
                 break;
             };
-            result.push(remaining.remove(index));
+            let edge = remaining.remove(index);
+            let labelled = edge
+                .kind()
+                .blocked_nodes(ctxt.bc_ctxt())
+                .filter_map(|node| node.as_local_node())
+                .chain(edge.kind().blocked_by_nodes(ctxt.bc_ctxt()))
+                .filter_map(|node| match node {
+                    PcgNode::LifetimeProjection(projection)
+                        if matches!(
+                            projection.label(),
+                            Some(LifetimeProjectionLabel::Location(_))
+                        ) =>
+                    {
+                        Some(projection)
+                    }
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
+            let strip = |node: LifetimeProjection<'tcx>| {
+                if labelled
+                    .iter()
+                    .any(|p| LifetimeProjection::<'tcx>::from(*p) == node)
+                {
+                    node.with_label(None, ctxt.bc_ctxt())
+                } else {
+                    node
+                }
+            };
+            // An edge between two versions of a projection (to its future
+            // node) has no counterpart without labels.
+            let between_versions = matches!(
+                edge.kind(),
+                BorrowPcgEdgeKind::BorrowFlow(flow)
+                    if strip(flow.long()) == strip(flow.short().into())
+            );
+            if !labelled.is_empty() && !between_versions {
+                let mut unlabelled = edge.kind().clone();
+                for projection in &labelled {
+                    unlabelled.label_lifetime_projections(
+                        &LabelNodePredicate::equals_lifetime_projection(*projection),
+                        None,
+                        ctxt,
+                    );
+                }
+                if in_target(&unlabelled) {
+                    for projection in labelled {
+                        // An edge between the two versions merged (from the
+                        // earlier one to the future node of the later one)
+                        // ends with the merge.
+                        let from: LifetimeProjection<'tcx> = projection.into();
+                        let to: LifetimeProjection<'tcx> =
+                            projection.with_label(None, ctxt.bc_ctxt()).into();
+                        let merged = |node: LifetimeProjection<'tcx>| {
+                            if node == from { to } else { node }
+                        };
+                        let mut kept = Vec::new();
+                        for mut other in remaining {
+                            if matches!(
+                                other.kind(),
+                                BorrowPcgEdgeKind::BorrowFlow(flow)
+                                    if merged(flow.long()) == merged(flow.short().into())
+                            ) {
+                                result.push(BackEdgeStep::Remove(other));
+                                continue;
+                            }
+                            other.label_lifetime_projections(
+                                &LabelNodePredicate::equals_lifetime_projection(projection),
+                                None,
+                                ctxt,
+                            );
+                            kept.push(other);
+                        }
+                        remaining = kept;
+                        result.push(BackEdgeStep::Unlabel(projection));
+                    }
+                    remaining.push(BorrowPcgEdge::new(unlabelled, edge.conditions));
+                    continue;
+                }
+            }
+            result.push(BackEdgeStep::Remove(edge));
         }
         result
     }
