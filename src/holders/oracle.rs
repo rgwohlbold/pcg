@@ -1,11 +1,15 @@
-//! A check of the transfers: it applies them to a set of *full* nodes and
-//! compares that set with the leaves of the PCG's graph, after every phase
-//! and on every edge of the control-flow graph.
+//! A check of the encoder's operations: it executes them the way Viper
+//! would, on a set of *full* nodes (the predicates held), and compares that
+//! set with the leaves of the PCG's graph, after every phase and on every
+//! edge of the control-flow graph.
 //!
-//! A leaf that is not full is *missing* (nothing gave it contents: a
-//! predicate an encoder would lack) and a full node that is not a leaf is
-//! *extra* (it holds contents, but is blocked: a predicate that is lost).
-//! Each phase with a missing or an extra node is a *mismatch*.
+//! - Giving up a predicate that is not held is a *permission error*: Viper
+//!   would fail to exhale it.
+//! - Getting a predicate that is already held is a *duplicate*.
+//! - A leaf that is not full is *missing* (nothing gave it contents: a
+//!   predicate the encoder would lack) and a full node that is not a leaf is
+//!   *extra* (it holds contents, but is blocked: a predicate that is lost).
+//!   Each phase with a missing or an extra node is a *mismatch*.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -18,11 +22,12 @@ use crate::{
 };
 
 use super::{
+    encoder::{Op, Source},
     graph::{Graph, Node, Tracking, is_future, is_labelled},
-    transfer::{Step, Transfer, Why},
+    transfer::{Step, Why},
 };
 
-/// What the check knows about the contents of the nodes.
+/// The predicates held, as far as the check knows.
 #[derive(Clone, Default)]
 pub(crate) struct Holders<'tcx> {
     pub(crate) full: HashSet<Node<'tcx>>,
@@ -33,43 +38,35 @@ pub(crate) struct Holders<'tcx> {
     pub(crate) gave_to_future: HashSet<Node<'tcx>>,
     /// Full nodes that the graph's shape says are blocked, reported once.
     pub(crate) lost: HashSet<Node<'tcx>>,
-    /// Nodes that passed their contents on earlier in the current phase.
-    pub(crate) gave_now: HashSet<Node<'tcx>>,
+    /// The nodes given a predicate in the current phase.
+    pub(crate) filled_now: HashSet<Node<'tcx>>,
 }
 
-/// A move that takes from nodes that hold nothing: an encoder would exhale
-/// predicates it does not have.
-pub(crate) struct EmptyMove<'tcx> {
+/// What executing an operation found wrong.
+pub(crate) struct Fault<'tcx> {
+    pub(crate) kind: &'static str,
+    /// For a split, the nodes the earlier transfer gave to.
+    pub(crate) earlier: Vec<Node<'tcx>>,
+    pub(crate) node: Node<'tcx>,
     pub(crate) why: Why,
-    /// Whether every empty source passed its contents on earlier in the
-    /// phase (one transfer split into several actions).
-    pub(crate) spent_in_phase: bool,
-    pub(crate) empty: Vec<Node<'tcx>>,
-    pub(crate) from: Vec<Node<'tcx>>,
 }
 
 impl<'tcx> Holders<'tcx> {
-    /// Applies the transfers and returns the moves from nodes that hold
-    /// nothing.
-    pub(crate) fn apply(
-        &mut self,
-        transfers: &[Transfer<'tcx>],
-        tracked: impl Fn(Node<'tcx>) -> bool,
-    ) -> Vec<EmptyMove<'tcx>> {
-        let mut empty_moves = Vec::new();
-        // The renames of an action happen at once.
-        let renames = transfers
+    /// Executes the operations of one action.
+    pub(crate) fn execute(&mut self, ops: &[Op<'tcx>]) -> Vec<Fault<'tcx>> {
+        let mut faults = Vec::new();
+        let renames = ops
             .iter()
-            .filter_map(|t| match t {
-                Transfer::Rename { from, to } => Some((*from, *to)),
-                Transfer::Move { .. } => None,
+            .filter_map(|op| match op {
+                Op::Rename { from, to } => Some((*from, *to)),
+                Op::Move { .. } => None,
             })
             .collect::<Vec<_>>();
         for set in [
             &mut self.full,
             &mut self.gave_to_future,
             &mut self.lost,
-            &mut self.gave_now,
+            &mut self.filled_now,
         ] {
             let renamed = renames
                 .iter()
@@ -78,38 +75,51 @@ impl<'tcx> Holders<'tcx> {
                 .collect::<Vec<_>>();
             set.extend(renamed);
         }
-        for t in transfers {
-            if let Transfer::Move { from, to, why } = t {
-                let from_tracked = from
-                    .iter()
-                    .copied()
-                    .filter(|f| tracked(*f))
-                    .collect::<Vec<_>>();
-                let empty = from_tracked
-                    .iter()
-                    .copied()
-                    .filter(|f| !self.full.contains(f))
-                    .collect::<Vec<_>>();
-                if !empty.is_empty() {
-                    empty_moves.push(EmptyMove {
+        for op in ops {
+            let Op::Move {
+                from,
+                to,
+                source,
+                why,
+            } = op
+            else {
+                continue;
+            };
+            for f in from {
+                if self.full.remove(f) {
+                    if *why == Why::BecameCurrent {
+                        self.gave_to_future.insert(*f);
+                    }
+                } else {
+                    faults.push(Fault {
+                        kind: "permission error",
+                        earlier: Vec::new(),
+                        node: *f,
                         why: *why,
-                        spent_in_phase: empty.iter().all(|f| self.gave_now.contains(f)),
-                        empty,
-                        from: from_tracked,
                     });
                 }
-                for f in from {
-                    if self.full.remove(f) {
-                        self.gave_now.insert(*f);
-                        if *why == Why::BecameCurrent {
-                            self.gave_to_future.insert(*f);
-                        }
-                    }
+            }
+            for t in to {
+                let filled_before = self.filled_now.contains(t);
+                self.filled_now.insert(*t);
+                if !self.full.insert(*t) {
+                    faults.push(Fault {
+                        kind: if filled_before { "fan-in" } else { "duplicate" },
+                        earlier: Vec::new(),
+                        node: *t,
+                        why: *why,
+                    });
+                } else if let Source::Split(earlier) = source {
+                    faults.push(Fault {
+                        kind: "split",
+                        earlier: earlier.clone(),
+                        node: *t,
+                        why: *why,
+                    });
                 }
-                self.full.extend(to.iter().copied());
             }
         }
-        empty_moves
+        faults
     }
 }
 
@@ -124,8 +134,8 @@ pub(crate) struct Report {
     pub(crate) mismatches: Vec<Value>,
     /// Removals of edges that the graph does not have.
     pub(crate) unknown_removals: Vec<Value>,
-    /// Moves that take from nodes that hold nothing.
-    pub(crate) empty_moves: Vec<Value>,
+    /// Permission errors, duplicates and continued split transfers.
+    pub(crate) faults: Vec<Value>,
 }
 
 pub(crate) struct Oracle<'a, 'tcx> {
@@ -165,8 +175,13 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
         );
     }
 
-    /// Records a step's findings and applies its transfers.
-    pub(crate) fn apply(&mut self, holders: &mut Holders<'tcx>, step: &Step<'tcx>) {
+    /// Records a step's findings and executes the encoder's operations.
+    pub(crate) fn execute(
+        &mut self,
+        holders: &mut Holders<'tcx>,
+        step: &Step<'tcx>,
+        ops: &[Op<'tcx>],
+    ) {
         if let Some(edge) = &step.unknown_removal {
             self.report.unknown_removals.push(json!({
                 "at": self.at,
@@ -175,19 +190,16 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
             }));
         }
         let before = holders.full.clone();
-        let tracking = &self.tracking;
-        let empty_moves = holders.apply(&step.transfers, |n| tracking.is_tracked(n));
-        for m in empty_moves {
+        for fault in holders.execute(ops) {
             let entry = json!({
                 "at": self.at,
                 "stmt": self.stmt,
-                "why": format!("{:?}", m.why),
-                "empty": m.empty.iter().map(|n| self.show(*n)).collect::<Vec<_>>(),
-                "all_empty": m.empty.len() == m.from.len(),
-                "spent_in_phase": m.spent_in_phase,
-                "from": m.from.iter().map(|n| self.show(*n)).collect::<Vec<_>>(),
+                "kind": fault.kind,
+                "why": format!("{:?}", fault.why),
+                "node": self.show(fault.node),
+                "earlier": fault.earlier.iter().map(|n| self.show(*n)).collect::<Vec<_>>(),
             });
-            self.report.empty_moves.push(entry);
+            self.report.faults.push(entry);
         }
         if tracing::enabled!(target: "pcg::holders", tracing::Level::DEBUG) {
             for n in holders.full.difference(&before) {
@@ -444,7 +456,7 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
             "rule_p_failures": [],
             "mismatches": r.mismatches,
             "unknown_removals": r.unknown_removals,
-            "empty_moves": r.empty_moves,
+            "faults": r.faults,
         })
     }
 }

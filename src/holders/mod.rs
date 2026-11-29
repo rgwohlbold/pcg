@@ -1,16 +1,20 @@
 //! A client of the PCG's results that follows which lifetime projections hold
 //! contents: the predicates that an encoding into Viper would hold.
 //!
-//! It has two parts:
+//! It has three parts:
 //!
 //! - [`transfer`] maps each action of the PCG to the transfers of contents
-//!   it makes (renames, and moves from some nodes to others), given the
+//!   it would make (renames, and moves from some nodes to others), given the
 //!   graph before the action. It records nothing about which nodes hold
-//!   contents: this is the part an encoder needs, one Viper operation per
-//!   transfer.
-//! - [`oracle`] checks the transfers: it applies them to a set of full nodes
-//!   and compares that set with the leaves of the PCG's graph ([`graph`])
-//!   after every phase and on every edge of the control-flow graph.
+//!   contents.
+//! - [`encoder`] keeps what an encoder needs to know (which nodes hold
+//!   contents, and which passed them on in the current phase) and turns the
+//!   transfers into operations on predicates: a transfer is made only from
+//!   nodes that hold contents. These two parts are what an encoder needs.
+//! - [`oracle`] checks the operations: it executes them as Viper would,
+//!   reporting the predicates given up but not held, and compares the
+//!   predicates held with the leaves of the PCG's graph ([`graph`]) after
+//!   every phase and on every edge of the control-flow graph.
 //!
 //! Only the lifetime projections that carry a mutable loan hold contents:
 //! a shared reference's predicate is `true`, and what a raw pointer points to
@@ -30,16 +34,18 @@
 //! The check is enabled in `pcg_bin` with `PCG_HOLDERS_REPLAY=<file>`; it
 //! appends one JSON line per function to the file.
 
+mod encoder;
 mod graph;
 mod oracle;
 mod transfer;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
 use crate::{PcgOutput, pcg::EvalStmtPhase, rustc_interface::middle::mir::BasicBlock};
 
+use encoder::Encoder;
 use graph::{Edge, Graph, strip_loop_labels, without_value};
 use oracle::{Holders, Oracle};
 
@@ -91,8 +97,7 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
                 Holders {
                     full: first.full.clone(),
                     lost: first.lost.clone(),
-                    gave_to_future: HashSet::default(),
-                    gave_now: HashSet::default(),
+                    ..Holders::default()
                 }
             }
             _ => Holders {
@@ -106,11 +111,14 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
             .flatten()
             .flat_map(|h| h.gave_to_future.iter().copied())
             .collect();
+        // The encoder starts each block with the predicates the check holds.
+        let mut encoder = Encoder::new(holders.full.clone());
         for (index, stmt) in pcg_block.statements.iter().enumerate() {
             oracle.set_stmt(body, block, index);
             for phase in EvalStmtPhase::phases() {
                 oracle.report.phases += 1;
-                holders.gave_now.clear();
+                encoder.start_phase();
+                holders.filled_now.clear();
                 // Each phase starts from the PCG's state before it; within
                 // the phase, the graph changes only by the phase's actions.
                 let mut graph = Graph::of_state(
@@ -124,7 +132,8 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
                 for action in stmt.actions(phase).iter() {
                     oracle.trace(action);
                     let step = transfer::step(&mut graph, &oracle.tracking, action);
-                    oracle.apply(&mut holders, &step);
+                    let ops = encoder.encode(&step.transfers, |n| oracle.tracking.is_tracked(n));
+                    oracle.execute(&mut holders, &step, &ops);
                 }
                 let actual = Graph::of_state(&stmt.states[phase], ctxt);
                 oracle.compare(
@@ -133,6 +142,9 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
                     Some(&start_leaves),
                     &phase.to_string(),
                 );
+                // After a mismatch, the check resynchronises; so does the
+                // encoder, so that one mismatch does not cause later ones.
+                encoder.full.clone_from(&holders.full);
             }
         }
         let Some(last) = pcg_block.statements.last() else {
@@ -144,13 +156,15 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
             .validity_conditions;
         for succ in &pcg_block.terminator.succs {
             let mut holders = holders.clone();
-            holders.gave_now.clear();
+            let mut encoder = Encoder::new(holders.full.clone());
+            holders.filled_now.clear();
             let mut graph = end.clone();
             oracle.at = format!("{block:?} -> {:?}", succ.block());
             for action in succ.actions().iter() {
                 oracle.trace(action);
                 let step = transfer::step(&mut graph, &oracle.tracking, action);
-                oracle.apply(&mut holders, &step);
+                let ops = encoder.encode(&step.transfers, |n| oracle.tracking.is_tracked(n));
+                oracle.execute(&mut holders, &step, &ops);
             }
             let mut actual = Graph::on_cfg_edge(
                 succ.entry_graph(),
