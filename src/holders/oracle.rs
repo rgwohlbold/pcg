@@ -11,7 +11,7 @@
 //!   *extra* (it holds contents, but is blocked: a predicate that is lost).
 //!   Each phase with a missing or an extra node is a *mismatch*.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -38,8 +38,11 @@ pub(crate) struct Holders<'tcx> {
     pub(crate) gave_to_future: HashSet<Node<'tcx>>,
     /// Full nodes that the graph's shape says are blocked, reported once.
     pub(crate) lost: HashSet<Node<'tcx>>,
-    /// The nodes given a predicate in the current phase.
-    pub(crate) filled_now: HashSet<Node<'tcx>>,
+    /// The nodes given a predicate in the current phase, with the number of
+    /// the action that first did.
+    pub(crate) filled_now: HashMap<Node<'tcx>, usize>,
+    /// The number of actions executed.
+    pub(crate) action: usize,
 }
 
 /// What executing an operation found wrong.
@@ -55,6 +58,7 @@ impl<'tcx> Holders<'tcx> {
     /// Executes the operations of one action.
     pub(crate) fn execute(&mut self, ops: &[Op<'tcx>]) -> Vec<Fault<'tcx>> {
         let mut faults = Vec::new();
+        self.action += 1;
         let renames = ops
             .iter()
             .filter_map(|op| match op {
@@ -62,12 +66,12 @@ impl<'tcx> Holders<'tcx> {
                 Op::Move { .. } => None,
             })
             .collect::<Vec<_>>();
-        for set in [
-            &mut self.full,
-            &mut self.gave_to_future,
-            &mut self.lost,
-            &mut self.filled_now,
-        ] {
+        let renamed = renames
+            .iter()
+            .filter_map(|(from, to)| self.filled_now.remove(from).map(|a| (*to, a)))
+            .collect::<Vec<_>>();
+        self.filled_now.extend(renamed);
+        for set in [&mut self.full, &mut self.gave_to_future, &mut self.lost] {
             let renamed = renames
                 .iter()
                 .filter(|(from, _)| set.remove(from))
@@ -100,11 +104,20 @@ impl<'tcx> Holders<'tcx> {
                 }
             }
             for t in to {
-                let filled_before = self.filled_now.contains(t);
-                self.filled_now.insert(*t);
-                if !self.full.insert(*t) {
+                let first_filled = self.filled_now.get(t).copied();
+                self.filled_now.entry(*t).or_insert(self.action);
+                let kind = match (self.full.insert(*t), first_filled) {
+                    (false, None) => Some("duplicate"),
+                    (false, Some(a)) if a == self.action => Some("fan-in, same action"),
+                    (false, Some(_)) => Some("fan-in, later action"),
+                    // The node was given away since it was filled: it left
+                    // with only the parts it had then.
+                    (true, Some(_)) => Some("refilled after use"),
+                    (true, None) => None,
+                };
+                if let Some(kind) = kind {
                     faults.push(Fault {
-                        kind: if filled_before { "fan-in" } else { "duplicate" },
+                        kind,
                         earlier: Vec::new(),
                         node: *t,
                         why: *why,
