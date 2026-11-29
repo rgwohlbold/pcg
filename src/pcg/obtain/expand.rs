@@ -333,6 +333,21 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                     )
                 };
             let deref = DerefEdge::new(base, blocked_lifetime_projection_label, ctxt);
+            // The reference's lifetime projection is labelled before the edge
+            // that blocks the labelled version is added: what it holds then
+            // passes into the dereferenced place with the edge.
+            if deref.blocked_lifetime_projection.label().is_some() {
+                self.apply_action(
+                    BorrowPcgAction::label_lifetime_projection(
+                        LabelNodePredicate::equals_lifetime_projection(
+                            deref.blocked_lifetime_projection.with_label(None, ctxt),
+                        ),
+                        deref.blocked_lifetime_projection.label(),
+                        "block deref",
+                    )
+                    .into(),
+                )?;
+            }
             self.render_debug_graph(None, "expand_place_one_level: before apply action");
             let action = BorrowPcgAction::add_edge(
                 BorrowPcgEdge::new(deref.into(), self.path_conditions()),
@@ -349,18 +364,6 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                 None,
                 "expand_place_one_level: after update_capabilities_for_deref",
             );
-            if deref.blocked_lifetime_projection.label().is_some() {
-                self.apply_action(
-                    BorrowPcgAction::label_lifetime_projection(
-                        LabelNodePredicate::equals_lifetime_projection(
-                            deref.blocked_lifetime_projection.with_label(None, ctxt),
-                        ),
-                        deref.blocked_lifetime_projection.label(),
-                        "block deref",
-                    )
-                    .into(),
-                )?;
-            }
             Ok(true)
         } else if matches!(expansion.kind, ProjectionKind::DerefRawPtr(_)) {
             let deref = RawPtrDerefEdge::new(base, ctxt);
