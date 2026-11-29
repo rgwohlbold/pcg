@@ -92,6 +92,7 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
                     full: first.full.clone(),
                     lost: first.lost.clone(),
                     gave_to_future: HashSet::default(),
+                    gave_now: HashSet::default(),
                 }
             }
             _ => Holders {
@@ -109,6 +110,7 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
             oracle.set_stmt(body, block, index);
             for phase in EvalStmtPhase::phases() {
                 oracle.report.phases += 1;
+                holders.gave_now.clear();
                 // Each phase starts from the PCG's state before it; within
                 // the phase, the graph changes only by the phase's actions.
                 let mut graph = Graph::of_state(
@@ -142,6 +144,7 @@ pub fn replay<'tcx>(output: &mut PcgOutput<'_, 'tcx>) -> Value {
             .validity_conditions;
         for succ in &pcg_block.terminator.succs {
             let mut holders = holders.clone();
+            holders.gave_now.clear();
             let mut graph = end.clone();
             oracle.at = format!("{block:?} -> {:?}", succ.block());
             for action in succ.actions().iter() {

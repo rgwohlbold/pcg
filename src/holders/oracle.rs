@@ -33,10 +33,30 @@ pub(crate) struct Holders<'tcx> {
     pub(crate) gave_to_future: HashSet<Node<'tcx>>,
     /// Full nodes that the graph's shape says are blocked, reported once.
     pub(crate) lost: HashSet<Node<'tcx>>,
+    /// Nodes that passed their contents on earlier in the current phase.
+    pub(crate) gave_now: HashSet<Node<'tcx>>,
+}
+
+/// A move that takes from nodes that hold nothing: an encoder would exhale
+/// predicates it does not have.
+pub(crate) struct EmptyMove<'tcx> {
+    pub(crate) why: Why,
+    /// Whether every empty source passed its contents on earlier in the
+    /// phase (one transfer split into several actions).
+    pub(crate) spent_in_phase: bool,
+    pub(crate) empty: Vec<Node<'tcx>>,
+    pub(crate) from: Vec<Node<'tcx>>,
 }
 
 impl<'tcx> Holders<'tcx> {
-    pub(crate) fn apply(&mut self, transfers: &[Transfer<'tcx>]) {
+    /// Applies the transfers and returns the moves from nodes that hold
+    /// nothing.
+    pub(crate) fn apply(
+        &mut self,
+        transfers: &[Transfer<'tcx>],
+        tracked: impl Fn(Node<'tcx>) -> bool,
+    ) -> Vec<EmptyMove<'tcx>> {
+        let mut empty_moves = Vec::new();
         // The renames of an action happen at once.
         let renames = transfers
             .iter()
@@ -45,7 +65,12 @@ impl<'tcx> Holders<'tcx> {
                 Transfer::Move { .. } => None,
             })
             .collect::<Vec<_>>();
-        for set in [&mut self.full, &mut self.gave_to_future, &mut self.lost] {
+        for set in [
+            &mut self.full,
+            &mut self.gave_to_future,
+            &mut self.lost,
+            &mut self.gave_now,
+        ] {
             let renamed = renames
                 .iter()
                 .filter(|(from, _)| set.remove(from))
@@ -55,14 +80,36 @@ impl<'tcx> Holders<'tcx> {
         }
         for t in transfers {
             if let Transfer::Move { from, to, why } = t {
+                let from_tracked = from
+                    .iter()
+                    .copied()
+                    .filter(|f| tracked(*f))
+                    .collect::<Vec<_>>();
+                let empty = from_tracked
+                    .iter()
+                    .copied()
+                    .filter(|f| !self.full.contains(f))
+                    .collect::<Vec<_>>();
+                if !empty.is_empty() {
+                    empty_moves.push(EmptyMove {
+                        why: *why,
+                        spent_in_phase: empty.iter().all(|f| self.gave_now.contains(f)),
+                        empty,
+                        from: from_tracked,
+                    });
+                }
                 for f in from {
-                    if self.full.remove(f) && *why == Why::BecameCurrent {
-                        self.gave_to_future.insert(*f);
+                    if self.full.remove(f) {
+                        self.gave_now.insert(*f);
+                        if *why == Why::BecameCurrent {
+                            self.gave_to_future.insert(*f);
+                        }
                     }
                 }
                 self.full.extend(to.iter().copied());
             }
         }
+        empty_moves
     }
 }
 
@@ -77,6 +124,8 @@ pub(crate) struct Report {
     pub(crate) mismatches: Vec<Value>,
     /// Removals of edges that the graph does not have.
     pub(crate) unknown_removals: Vec<Value>,
+    /// Moves that take from nodes that hold nothing.
+    pub(crate) empty_moves: Vec<Value>,
 }
 
 pub(crate) struct Oracle<'a, 'tcx> {
@@ -126,7 +175,20 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
             }));
         }
         let before = holders.full.clone();
-        holders.apply(&step.transfers);
+        let tracking = &self.tracking;
+        let empty_moves = holders.apply(&step.transfers, |n| tracking.is_tracked(n));
+        for m in empty_moves {
+            let entry = json!({
+                "at": self.at,
+                "stmt": self.stmt,
+                "why": format!("{:?}", m.why),
+                "empty": m.empty.iter().map(|n| self.show(*n)).collect::<Vec<_>>(),
+                "all_empty": m.empty.len() == m.from.len(),
+                "spent_in_phase": m.spent_in_phase,
+                "from": m.from.iter().map(|n| self.show(*n)).collect::<Vec<_>>(),
+            });
+            self.report.empty_moves.push(entry);
+        }
         if tracing::enabled!(target: "pcg::holders", tracing::Level::DEBUG) {
             for n in holders.full.difference(&before) {
                 tracing::debug!(target: "pcg::holders", "  +full {}", self.show(*n));
@@ -382,6 +444,7 @@ impl<'a, 'tcx> Oracle<'a, 'tcx> {
             "rule_p_failures": [],
             "mismatches": r.mismatches,
             "unknown_removals": r.unknown_removals,
+            "empty_moves": r.empty_moves,
         })
     }
 }
