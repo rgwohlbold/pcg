@@ -871,6 +871,19 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         let phase = self.phase();
         let removed_from = match &action {
             PcgAction::Borrow(borrow_action) => match &borrow_action.kind {
+                // A future edge from an expansion or a borrow records where
+                // its sources' contents went, another node: its removal gives
+                // nothing back to them, so they are not the latest version.
+                BorrowPcgActionKind::RemoveEdge(edge)
+                    if matches!(
+                        &edge.value,
+                        BorrowPcgEdgeKind::BorrowFlow(flow)
+                            if flow.kind.is_future_from_expansion()
+                                || flow.kind.is_future_from_borrow()
+                    ) =>
+                {
+                    Vec::new()
+                }
                 BorrowPcgActionKind::RemoveEdge(edge) => edge
                     .value
                     .blocked_nodes(self.ctxt.bc_ctxt())
