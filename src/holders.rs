@@ -298,7 +298,8 @@ fn mutable_occurrence<'tcx>(
                 && (lifetime == GeneralizedLifetime::Region((*region).into())
                     || rec(*inner, visited))
         }
-        ty::TyKind::RawPtr(inner, mutability) => mutability.is_mut() && rec(*inner, visited),
+        // What a raw pointer points to has no predicate.
+        ty::TyKind::RawPtr(..) => false,
         ty::TyKind::Adt(def, args) => {
             if def.is_box() {
                 return rec(args.type_at(0), visited);
@@ -684,7 +685,8 @@ impl<'a, 'tcx> Replay<'a, 'tcx> {
 
     /// Whether the lifetime projection's lifetime is that of a mutable
     /// reference in its place's type, reached through mutable references
-    /// only (a mutable reference behind a shared one is frozen). A type
+    /// only (a mutable reference behind a shared one is frozen). Nothing
+    /// reached through a raw pointer carries one: it has no predicate. A type
     /// parameter's `RegionsIn(T)`, an alias and a trait object may hold
     /// mutable references and count as carrying one.
     fn carries_mutable_loan(&self, n: Node<'tcx>) -> bool {
@@ -699,7 +701,8 @@ impl<'a, 'tcx> Replay<'a, 'tcx> {
         }
         let lifetime: GeneralizedLifetime<'tcx> = lp.region(self.ctxt);
         let ty = base.place().ty(self.ctxt).ty;
-        let result = mutable_occurrence(ty, lifetime, self.ctxt.tcx(), &mut HashSet::default());
+        let result = !base.place().contains_unsafe_deref(self.ctxt)
+            && mutable_occurrence(ty, lifetime, self.ctxt.tcx(), &mut HashSet::default());
         self.mutable_loan.borrow_mut().insert(n, result);
         result
     }
