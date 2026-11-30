@@ -20,7 +20,10 @@ use crate::{
         triple::TripleWalker,
         visitor::upgrade::AdjustCapabilityReason,
     },
-    rustc_interface::middle::mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+    rustc_interface::{
+        VariantIdx,
+        middle::mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+    },
     utils::{data_structures::HashSet, display::DisplayWithCompilerCtxt},
 };
 
@@ -300,14 +303,16 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
 
     /// Connects aggregate operand projections `sources` (each paired with its
     /// operand index) to `target`: adds one [`AggregateEdge`] per lifetime
-    /// projection of `target` from the sources that outlive it, and redirects
-    /// each source's future edges into `target`.
+    /// projection of `target` from the sources that outlive it (recording
+    /// `variant` for enums), and redirects each source's future edges into
+    /// `target`.
     fn connect_aggregate(
         &mut self,
         sources: &[(
             LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
             usize,
         )],
+        variant: Option<VariantIdx>,
         target: Place<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
@@ -331,7 +336,7 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            AggregateEdge::new(outliving, target_proj.into()).into(),
+                            AggregateEdge::new(outliving, variant, target_proj.into()).into(),
                             self.pcg.borrow.validity_conditions.clone(),
                         ),
                         "connect_aggregate",
