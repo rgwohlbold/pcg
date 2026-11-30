@@ -33,7 +33,10 @@ use crate::utils::{
 };
 
 use super::{AnalysisObject, EvalStmtPhase, Pcg, PcgNode, PcgRefLike};
-use crate::error::{PcgError, PcgUnsupportedError};
+use crate::{
+    borrow_pcg::edge_data::LabelNodePredicate,
+    error::{PcgError, PcgUnsupportedError},
+};
 
 mod assign;
 mod function_call;
@@ -97,6 +100,22 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         for created_location in self.ctxt.bc().twophase_borrow_activations(self.location()) {
             self.activate_twophase_borrow_created_at(created_location)?;
         }
+        // A place whose future node becomes current when its last borrower
+        // expires can in turn make the edges that block it expire, e.g. the
+        // borrow `r = &mut x` once a reborrow through `r` ends and `x`'s
+        // future node is a leaf: they expire in the same step. This ends,
+        // as each round restores a capability to a place that had none.
+        while self.restore_leaf_future_node_places()? {
+            self.place_obtainer()
+                .pack_old_and_dead_borrow_leaves(None)?;
+        }
+        Ok(())
+    }
+
+    /// Gives back their capability to the current places whose future node is
+    /// a leaf and that are neither expanded nor borrowed, and makes their
+    /// future nodes current. Returns whether there were any.
+    fn restore_leaf_future_node_places(&mut self) -> Result<bool, PcgError> {
         let frozen_graph = self.pcg.borrow.graph.frozen_graph();
         let leaf_nodes = frozen_graph.leaf_nodes(self.ctxt.bc_ctxt());
         let leaf_future_node_places = leaf_nodes
@@ -112,8 +131,8 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 }
             })
             .collect::<HashSet<_>>();
+        let mut restored = false;
         for place in leaf_future_node_places {
-            // If the place is a leaf, and it's not borrowed, then we remove the future label
             if self.pcg.is_expansion_leaf(place, self.ctxt)
                 && !self
                     .ctxt
@@ -121,16 +140,36 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                     .is_directly_blocked(place, self.location(), self.ctxt.bc_ctxt())
                 && self.pcg.capability_of(place, self.ctxt).is_none()
             {
-                let action = PcgAction::restore_capability(
+                // An owned place gets the capability of its initialisation
+                // state, which after a join can be uninitialised on a path
+                // where the place was not lent, e.g. assigned in one branch
+                // only.
+                let capability = place
+                    .as_owned_place(self.ctxt)
+                    .and_then(|owned| self.pcg.owned.owned_capability(owned))
+                    .unwrap_or(CapabilityKind::Exclusive);
+                self.record_and_apply_action(PcgAction::restore_capability(
                     place,
-                    CapabilityKind::Exclusive,
+                    capability,
                     "Leaf future node restore cap",
                     self.ctxt,
-                );
-                self.record_and_apply_action(action)?;
+                ))?;
+                // Restoring exclusive capability makes the future nodes
+                // current as well; for a lesser one this does.
+                if capability != CapabilityKind::Exclusive {
+                    self.record_and_apply_action(
+                        BorrowPcgAction::label_lifetime_projection(
+                            LabelNodePredicate::all_future_postfixes(place),
+                            None,
+                            "Leaf future node becomes current",
+                        )
+                        .into(),
+                    )?;
+                }
+                restored = true;
             }
         }
-        Ok(())
+        Ok(restored)
     }
 
     pub(crate) fn apply(
