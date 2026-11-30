@@ -301,7 +301,11 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         _ => None,
                     };
                     if !capability.is_exclusive() {
-                        self.remove_unchanged_lifetime_projection_expansion(rp.into(), ctxt)?;
+                        self.remove_unchanged_lifetime_projection_expansion(
+                            rp.into(),
+                            pe.guide(),
+                            ctxt,
+                        )?;
                         continue;
                     }
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
@@ -388,7 +392,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     if !still_expanded || changed_elsewhere {
                         self.create_aggregate_lifetime_projections(rp, rest, &rp_expansion, ctxt)?;
                     } else {
-                        self.remove_unchanged_lifetime_projection_expansion(rp, ctxt)?;
+                        self.remove_unchanged_lifetime_projection_expansion(rp, pe.guide(), ctxt)?;
                     }
                 }
             }
@@ -458,13 +462,14 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         Ok(())
     }
 
-    /// Removes the expansion of the unlabelled lifetime projection `rp` of a
-    /// collapsed place if nothing but the expansion is attached to its parts:
-    /// then `rp` was not changed through the expansion and still holds what
-    /// the parts do, so the expansion records nothing.
+    /// Removes the expansion of the unlabelled lifetime projection `rp` by the
+    /// parts of a collapsed place with `guide` if nothing but the expansion is
+    /// attached to the parts: then `rp` was not changed through the expansion
+    /// and still holds what the parts do, so the expansion records nothing.
     fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
         rp: LocalLifetimeProjection<'tcx>,
+        guide: Option<RepackGuide>,
         ctxt: Ctxt,
     ) -> Result<(), PcgError> {
         let graph = &self.borrows_state().graph;
@@ -478,6 +483,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     return false;
                 };
                 expansion.base == rp
+                    && expansion.guide == guide
                     && expansion.expansion.iter().all(|part| {
                         graph
                             .edges_blocking(
