@@ -622,6 +622,7 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                     BorrowPcgEdge::new(
                         AggregateEdge::new(
                             aggregate.sources_with_operand_indices().collect(),
+                            aggregate.variant(),
                             new_target,
                         )
                         .into(),
