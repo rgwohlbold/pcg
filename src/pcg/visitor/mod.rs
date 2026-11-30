@@ -394,6 +394,20 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> FallableVisitor<'tcx>
         location: Location,
     ) -> Result<(), PcgError> {
         self.super_terminator_fallable(terminator, location)?;
+        // A drop deinitializes the place, as an assignment overwrites it (see
+        // `stmt_pre_main`).
+        if self.phase() == EvalStmtPhase::PreMain
+            && let mir::TerminatorKind::Drop { place, .. } = &terminator.kind
+        {
+            let place: Place<'tcx> = (*place).into();
+            if let Some(cap) = self.pcg.capability_of(place, self.ctxt)
+                && cap != CapabilityKind::Write
+            {
+                self.record_and_apply_action(
+                    BorrowPcgAction::weaken(place, cap, Some(CapabilityKind::Write), "drop").into(),
+                )?;
+            }
+        }
         if self.phase() == EvalStmtPhase::PostMain
             && let mir::TerminatorKind::Call {
                 func,

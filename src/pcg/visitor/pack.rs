@@ -465,10 +465,14 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 };
             }
 
+            // A write-only place, e.g. after a drop, has nothing to give back
+            // to its parent place until it is written.
             if p.is_place()
                 && !place.place().projection.is_empty()
                 && !fg.has_edge_blocking(place.into(), ctxt)
                 && !place.place().contains_unsafe_deref(ctxt)
+                && (!place.is_current()
+                    || self.pcg.capability_of(place.place(), ctxt) != Some(CapabilityKind::Write))
             {
                 return ShouldKillNode::Yes {
                     reason:
