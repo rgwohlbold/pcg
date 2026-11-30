@@ -3,8 +3,9 @@ use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
         GeneralizedLifetime,
-        borrow_pcg_edge::BorrowPcgEdge,
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
         edge::{
+            aggregate::AggregateEdge,
             borrow_flow::{
                 AssignmentData, BorrowFlowEdge, BorrowFlowEdgeKind, CastData, OperandType,
                 private::FutureEdgeKind,
@@ -13,14 +14,17 @@ use crate::{
             kind::BorrowPcgEdgeKind,
         },
         edge_data::LabelNodePredicate,
-        region_projection::{HasTy, PlaceOrConst},
+        region_projection::{HasTy, PcgLifetimeProjectionLike, PlaceOrConst},
     },
     pcg::{
         CapabilityKind, EvalStmtPhase, PcgNode, PcgRefLike,
         obtain::{ActionApplier, HasSnapshotLocation, expand::PlaceExpander},
         place_capabilities::PlaceCapabilitiesInterface,
     },
-    rustc_interface::middle::mir::{self, CastKind, Operand, Rvalue},
+    rustc_interface::{
+        FieldIdx,
+        middle::mir::{self, CastKind, Operand, Rvalue},
+    },
     utils::Place,
 };
 
@@ -105,6 +109,17 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     }
                 }
                 self.connect_aggregate(&sources, target)?;
+                let Rvalue::Aggregate(box kind, _) = rvalue else {
+                    unreachable!()
+                };
+                for (operand_index, field) in fields.iter().enumerate() {
+                    if let Operand::Move(moved) = field
+                        && let Some(into) =
+                            self.aggregate_operand_place(kind, target, operand_index)
+                    {
+                        self.redirect_borrows_of_moved((*moved).into(), into, Some(target))?;
+                    }
+                }
             }
             Rvalue::Use(operand, ..) => {
                 let p = operand.place();
@@ -144,6 +159,9 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     }
                 }
                 self.assignment_projections(operand, target, None)?;
+                if let Operand::Move(moved) = operand {
+                    self.redirect_borrows_of_moved((*moved).into(), target, None)?;
+                }
             }
             Rvalue::Cast(kind, operand, ty) => {
                 if let CastKind::PtrToPtr = kind {
@@ -220,6 +238,169 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                 )?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The place that the value of the operand at `index` of an aggregate
+    /// of `kind` assigned to `target` is in: its field of `target`, of the
+    /// variant for an enum. `None` for the element of an array or a union's
+    /// field.
+    fn aggregate_operand_place(
+        &self,
+        kind: &mir::AggregateKind<'tcx>,
+        target: Place<'tcx>,
+        index: usize,
+    ) -> Option<Place<'tcx>> {
+        let ctxt = self.ctxt;
+        let base = match kind {
+            mir::AggregateKind::Adt(def_id, variant, _, _, None) => {
+                let def = ctxt.tcx().adt_def(*def_id);
+                if def.is_union() {
+                    return None;
+                }
+                if def.is_enum() {
+                    target
+                        .project_deeper(
+                            mir::ProjectionElem::Downcast(
+                                Some(def.variant(*variant).name),
+                                *variant,
+                            ),
+                            ctxt,
+                        )
+                        .ok()?
+                } else {
+                    target
+                }
+            }
+            mir::AggregateKind::Tuple | mir::AggregateKind::Closure(..) => target,
+            _ => return None,
+        };
+        // `project_deeper` takes the field's type from the base's.
+        base.project_deeper(
+            mir::ProjectionElem::Field(FieldIdx::from_usize(index), ctxt.tcx().types.unit),
+            ctxt,
+        )
+        .ok()
+    }
+
+    /// Moves the mutable borrows that the value of `moved` holds along with
+    /// the value, which a move put into `into`: the borrows assigned to `moved`
+    /// if it is a reference, those held by `moved`, and those whose reference
+    /// is in `moved`, a part of their holder. Their assigned reference is
+    /// rebased from `moved` onto `into`; their holder becomes `holder` (the
+    /// aggregate whose operand `moved` is), or else `into` if the reference
+    /// is a part of it. What the borrows gave out moved on with the value, so it
+    /// is the place that now holds it that gives it back when they expire.
+    ///
+    /// The edge that passed the value's lifetime projection on is removed:
+    /// the assignment edge between the two places' projections, or the
+    /// operand's source of the aggregate edge. The removal and addition of
+    /// each borrow are recorded in the same phase, which tells them apart
+    /// from the borrow's expiry.
+    fn redirect_borrows_of_moved(
+        &mut self,
+        moved: Place<'tcx>,
+        into: Place<'tcx>,
+        holder: Option<Place<'tcx>>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        let labelled = MaybeLabelledPlace::new(moved, Some(self.pre_operand_move_label()));
+        let borrows = self
+            .pcg
+            .borrows_graph()
+            .edges()
+            .filter_map(|edge| match edge.kind {
+                BorrowPcgEdgeKind::Borrow(borrow)
+                    if borrow.is_mut()
+                        && (borrow.blocking_place() == labelled
+                        || matches!(
+                            (borrow.holder(), borrow.assigned_ref()),
+                            (
+                                Some(MaybeLabelledPlace::Current(holder)),
+                                MaybeLabelledPlace::Current(assigned),
+                            ) if holder.is_strict_prefix_of(moved) && moved.is_prefix_of(assigned)
+                        )) =>
+                {
+                    Some((borrow.clone(), edge.conditions.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (borrow, conditions) in borrows {
+            let mut assigned = into;
+            for elem in &borrow.assigned_ref().place().projection[moved.projection.len()..] {
+                let Ok(deeper) = assigned.project_deeper(*elem, ctxt) else {
+                    return Ok(());
+                };
+                assigned = deeper;
+            }
+            let new_holder = holder.or((assigned != into).then_some(into));
+            let redirected = borrow.reassigned(assigned, new_holder);
+            let old_projection = borrow
+                .assigned_lifetime_projection(ctxt)
+                .to_pcg_lifetime_projection();
+            let new_projection = redirected.assigned_lifetime_projection(ctxt);
+            let mut replaced = Vec::new();
+            for edge in self.pcg.borrows_graph().edges() {
+                match edge.kind {
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
+                            && (flow.long() == old_projection
+                                || flow.long().base == PlaceOrConst::Place(labelled.into()))
+                            && flow.short() == new_projection =>
+                    {
+                        replaced.push((edge.to_owned_edge(), None));
+                    }
+                    BorrowPcgEdgeKind::Aggregate(aggregate)
+                        if aggregate.target() == new_projection
+                            && aggregate.sources().iter().any(|source| {
+                                *source == old_projection
+                                    || source.base == PlaceOrConst::Place(labelled.into())
+                            }) =>
+                    {
+                        let rest = aggregate
+                            .sources_with_operand_indices()
+                            .filter(|(source, _)| {
+                                *source != old_projection
+                                    && source.base != PlaceOrConst::Place(labelled.into())
+                            })
+                            .collect::<Vec<_>>();
+                        let rest = (!rest.is_empty()).then(|| {
+                            BorrowPcgEdge::new(
+                                AggregateEdge::new(rest, aggregate.target()).into(),
+                                edge.conditions.clone(),
+                            )
+                        });
+                        replaced.push((edge.to_owned_edge(), rest));
+                    }
+                    _ => {}
+                }
+            }
+            for (edge, rest) in replaced {
+                self.record_and_apply_action(
+                    BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value").into(),
+                )?;
+                if let Some(rest) = rest {
+                    self.record_and_apply_action(
+                        BorrowPcgAction::add_edge(rest, "redirect borrows of moved value").into(),
+                    )?;
+                }
+            }
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
+                    "redirect borrows of moved value",
+                )
+                .into(),
+            )?;
+            self.record_and_apply_action(
+                BorrowPcgAction::add_edge(
+                    BorrowPcgEdge::new(redirected.into(), conditions),
+                    "redirect borrows of moved value",
+                )
+                .into(),
+            )?;
         }
         Ok(())
     }

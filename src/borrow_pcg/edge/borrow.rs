@@ -46,6 +46,11 @@ pub struct BorrowEdge<'tcx, P = Place<'tcx>> {
     pub(crate) blocked_place: MaybeLabelledPlace<'tcx, P>,
     /// The place that is assigned by the borrow, e.g. the x in `let x = &mut y;`
     pub(crate) assigned_ref: MaybeLabelledPlace<'tcx, P>,
+    /// The place that holds `assigned_ref` when the reference was moved into
+    /// a part of an aggregate, e.g. `s` for `s.f` after `s = S { f: move x }`.
+    /// The borrow is then blocked by the lifetime projection of the holder
+    /// whose region is the reference's, instead of the reference's own.
+    pub(crate) holder: Option<MaybeLabelledPlace<'tcx, P>>,
     kind: mir::BorrowKind,
 
     /// The location when the borrow was created
@@ -114,7 +119,10 @@ where
             PcgNode::LifetimeProjection(initial_assigned_lifetime_projection.rebase());
         let node_context = LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Borrow);
         if predicate.applies_to(from, node_context) {
-            let changed = self.assigned_ref.label_place(labeller, ctxt);
+            let mut changed = self.assigned_ref.label_place(labeller, ctxt);
+            if let Some(holder) = &mut self.holder {
+                changed |= holder.label_place(labeller, ctxt);
+            }
             if changed {
                 result.insert(NodeReplacement::new(
                     from,
@@ -132,6 +140,9 @@ impl<'a, 'tcx: 'a, Ctxt: HasCompilerCtxt<'a, 'tcx> + DebugCtxt> HasValidityCheck
     fn check_validity(&self, ctxt: Ctxt) -> Result<(), String> {
         self.blocked_place.check_validity(ctxt)?;
         self.assigned_ref.check_validity(ctxt)?;
+        if let Some(holder) = &self.holder {
+            holder.check_validity(ctxt)?;
+        }
         Ok(())
     }
 }
@@ -143,10 +154,15 @@ impl<'a, 'tcx: 'a, Ctxt: HasCompilerCtxt<'a, 'tcx>> DisplayWithCtxt<Ctxt> for Bo
         } else {
             String::new()
         };
+        let holder_part = match &self.holder {
+            Some(holder) => format!(" in {}", holder.display_output(ctxt, mode).into_text()),
+            None => String::new(),
+        };
         DisplayOutput::Text(
             format!(
-                "borrow: {}{} = &{} {}",
+                "borrow: {}{}{} = &{} {}",
                 self.assigned_ref.display_output(ctxt, mode).into_text(),
+                holder_part,
                 rp_part,
                 if self.kind.mutability() == Mutability::Mut {
                     "mut "
@@ -219,6 +235,13 @@ impl<'tcx> BorrowEdge<'tcx> {
         self.assigned_ref
     }
 
+    /// The place that holds the assigned reference, if it was moved into a
+    /// part of an aggregate (see the field).
+    #[must_use]
+    pub fn holder(&self) -> Option<MaybeLabelledPlace<'tcx>> {
+        self.holder
+    }
+
     #[must_use]
     pub fn blocked_place(&self) -> MaybeLabelledPlace<'tcx> {
         self.blocked_place
@@ -242,11 +265,35 @@ impl<'tcx> BorrowEdge<'tcx> {
             kind,
             reserve_location: reservation_location,
             region,
+            holder: None,
             assigned_lifetime_projection_label: None,
             borrow_index: ctxt.bc().region_to_borrow_index(region.into()),
         };
         borrow.assert_validity(ctxt);
         borrow
+    }
+
+    /// The same borrow, assigned to the current reference `assigned_ref`,
+    /// held by the current place `holder` if any, e.g. after the reference
+    /// it was assigned to is moved there.
+    pub(crate) fn reassigned(
+        &self,
+        assigned_ref: Place<'tcx>,
+        holder: Option<Place<'tcx>>,
+    ) -> Self {
+        Self {
+            assigned_ref: assigned_ref.into(),
+            holder: holder.map(Into::into),
+            assigned_lifetime_projection_label: None,
+            ..self.clone()
+        }
+    }
+
+    /// The place whose lifetime projection blocks the borrow: the holder, or
+    /// else the assigned reference.
+    #[must_use]
+    pub fn blocking_place(&self) -> MaybeLabelledPlace<'tcx> {
+        self.holder.unwrap_or(self.assigned_ref)
     }
 
     pub(crate) fn reserve_location(&self) -> Location {
@@ -278,7 +325,7 @@ impl<'tcx, P: Copy + std::fmt::Debug> BorrowEdge<'tcx, P> {
     {
         match self.assigned_ref.place().rust_ty(ctxt).kind() {
             ty::TyKind::Ref(region, _, _) => LifetimeProjection::new::<Ctxt, GeneralizedLifetime>(
-                self.assigned_ref,
+                self.holder.unwrap_or(self.assigned_ref),
                 (*region).into(),
                 self.assigned_lifetime_projection_label,
                 ctxt,
