@@ -349,10 +349,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                 .assigned_lifetime_projection(ctxt)
                 .to_pcg_lifetime_projection();
             let new_projection = redirected.assigned_lifetime_projection(ctxt);
-            // The moved value's projection of the reference's region, which
-            // is `old_projection` unless the reference is a part of a holder
-            // that a part of was moved. The value's other projections, e.g.
-            // of the lifetimes inside the referent, still pass theirs on.
+            // The moved place's projection of the reference's region; its others keep flowing.
             let ty::TyKind::Ref(region, _, _) = borrow.assigned_ref().place().rust_ty(ctxt).kind()
             else {
                 continue;
