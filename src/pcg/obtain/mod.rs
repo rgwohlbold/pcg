@@ -1,7 +1,6 @@
 pub(crate) mod expand;
 
 use crate::borrow_pcg::action::PermissionSemantics;
-
 use std::marker::PhantomData;
 
 use crate::{
@@ -303,6 +302,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         _ => None,
                     };
                     if !capability.is_exclusive() {
+                        self.remove_unchanged_lifetime_projection_expansion(rp.into(), ctxt)?;
                         continue;
                     }
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
@@ -388,6 +388,8 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     }
                     if !still_expanded || changed_elsewhere {
                         self.create_aggregate_lifetime_projections(rp, rest, &rp_expansion, ctxt)?;
+                    } else {
+                        self.remove_unchanged_lifetime_projection_expansion(rp, ctxt)?;
                     }
                 }
             }
@@ -453,6 +455,57 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 "downgrade expansion to read",
                 ctxt,
             ))?;
+        }
+        Ok(())
+    }
+
+    /// Removes the expansion of the unlabelled lifetime projection `rp` of a
+    /// collapsed place if nothing but the expansion is attached to its parts:
+    /// then `rp` was not changed through the expansion and still holds what
+    /// the parts do, so the expansion records nothing.
+    fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
+        &mut self,
+        rp: LocalLifetimeProjection<'tcx>,
+        ctxt: Ctxt,
+    ) -> Result<(), PcgError> {
+        let graph = &self.borrows_state().graph;
+        let edges = graph
+            .edges()
+            .filter(|edge| {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) = edge.kind
+                else {
+                    return false;
+                };
+                expansion.base == rp
+                    && expansion.expansion.iter().all(|part| {
+                        graph
+                            .edges_blocking(
+                                PcgNode::LifetimeProjection(part.rebase()),
+                                ctxt.bc_ctxt(),
+                            )
+                            .next()
+                            .is_none()
+                            && graph
+                                .edges_blocked_by(
+                                    PcgNode::LifetimeProjection(*part),
+                                    ctxt.bc_ctxt(),
+                                )
+                                .all(|other| other.kind == edge.kind)
+                    })
+            })
+            .map(BorrowPcgEdgeLike::to_owned_edge)
+            .collect::<Vec<_>>();
+        for edge in edges {
+            self.apply_action(
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Return,
+                    "collapse: the expansion records nothing",
+                )
+                .into(),
+            )?;
         }
         Ok(())
     }
