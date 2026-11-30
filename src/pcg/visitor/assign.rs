@@ -114,10 +114,18 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                         sources.push((source_proj.with_base(maybe_labelled), operand_index));
                     }
                 }
-                self.connect_aggregate(&sources, target)?;
                 let Rvalue::Aggregate(box kind, _) = rvalue else {
                     unreachable!()
                 };
+                let variant = match kind {
+                    mir::AggregateKind::Adt(def_id, variant, ..)
+                        if ctxt.tcx().adt_def(*def_id).is_enum() =>
+                    {
+                        Some(*variant)
+                    }
+                    _ => None,
+                };
+                self.connect_aggregate(&sources, variant, target)?;
                 for (operand_index, field) in fields.iter().enumerate() {
                     if let Operand::Move(moved) = field
                         && let Some(into) =
@@ -380,7 +388,8 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                             .collect::<Vec<_>>();
                         let rest = (!rest.is_empty()).then(|| {
                             BorrowPcgEdge::new(
-                                AggregateEdge::new(rest, aggregate.target()).into(),
+                                AggregateEdge::new(rest, aggregate.variant(), aggregate.target())
+                                    .into(),
                                 edge.conditions.clone(),
                             )
                         });
