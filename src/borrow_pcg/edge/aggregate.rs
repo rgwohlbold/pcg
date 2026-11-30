@@ -18,6 +18,7 @@ use crate::{
         },
     },
     pcg::{PcgNode, PcgNodeLike},
+    rustc_interface::VariantIdx,
     utils::{
         DebugCtxt, HasBorrowCheckerCtxt, PcgPlace, Place,
         data_structures::HashSet,
@@ -43,6 +44,9 @@ pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     /// it is a lifetime projection of (case 1), or `None` for a part of a
     /// collapsed place (case 2), whose place says which part it is.
     operand_indices: Vec<Option<usize>>,
+    /// For an assigned enum value (case 1), the variant it was assigned, whose
+    /// fields the operand indices refer to.
+    variant: Option<VariantIdx>,
     pub(crate) target: LocalLifetimeProjection<'tcx, P>,
 }
 
@@ -52,12 +56,14 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
             LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>,
             Option<usize>,
         )>,
+        variant: Option<VariantIdx>,
         target: LocalLifetimeProjection<'tcx, P>,
     ) -> Self {
         let (sources, operand_indices) = sources.into_iter().unzip();
         Self {
             sources,
             operand_indices,
+            variant,
             target,
         }
     }
@@ -82,6 +88,12 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
             .iter()
             .copied()
             .zip(self.operand_indices.iter().copied())
+    }
+
+    /// For an assigned enum value, the variant it was assigned, whose fields
+    /// the operand indices refer to.
+    pub fn variant(&self) -> Option<VariantIdx> {
+        self.variant
     }
 
     /// The lifetime projection of the value.

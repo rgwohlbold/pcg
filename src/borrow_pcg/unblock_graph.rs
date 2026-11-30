@@ -137,7 +137,7 @@ impl<'tcx> UnblockGraph<'tcx> {
             .map(|node| ((*node).into(), None))
             .collect();
         Some(BorrowPcgEdge::new(
-            AggregateEdge::new(sources, expansion.base).into(),
+            AggregateEdge::new(sources, None, expansion.base).into(),
             edge.conditions().clone(),
         ))
     }
@@ -214,7 +214,7 @@ impl<'tcx> UnblockGraph<'tcx> {
         Some([
             BorrowPcgEdge::new(expansion.into(), edge.conditions().clone()),
             BorrowPcgEdge::new(
-                AggregateEdge::new(sources, earlier).into(),
+                AggregateEdge::new(sources, None, earlier).into(),
                 edge.conditions().clone(),
             ),
         ])

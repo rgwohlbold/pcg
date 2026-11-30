@@ -534,7 +534,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         }
         if !sources.is_empty() {
             let edge = BorrowPcgEdge::new(
-                AggregateEdge::new(sources, base).into(),
+                AggregateEdge::new(sources, None, base).into(),
                 self.borrows_state().validity_conditions.clone(),
             );
             self.apply_action(
