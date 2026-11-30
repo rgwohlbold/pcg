@@ -14,7 +14,10 @@ use crate::{
             kind::BorrowPcgEdgeKind,
         },
         edge_data::LabelNodePredicate,
-        region_projection::{HasTy, PcgLifetimeProjectionLike, PlaceOrConst},
+        region_projection::{
+            HasTy, LifetimeProjection, PcgLifetimeProjectionBase, PcgLifetimeProjectionLike,
+            PlaceOrConst,
+        },
     },
     pcg::{
         CapabilityKind, EvalStmtPhase, PcgNode, PcgRefLike,
@@ -23,7 +26,10 @@ use crate::{
     },
     rustc_interface::{
         FieldIdx,
-        middle::mir::{self, CastKind, Operand, Rvalue},
+        middle::{
+            mir::{self, CastKind, Operand, Rvalue},
+            ty,
+        },
     },
     utils::Place,
 };
@@ -343,30 +349,37 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                 .assigned_lifetime_projection(ctxt)
                 .to_pcg_lifetime_projection();
             let new_projection = redirected.assigned_lifetime_projection(ctxt);
+            // The moved value's projection of the reference's region, which
+            // is `old_projection` unless the reference is a part of a holder
+            // that a part of was moved. The value's other projections, e.g.
+            // of the lifetimes inside the referent, still pass theirs on.
+            let ty::TyKind::Ref(region, _, _) = borrow.assigned_ref().place().rust_ty(ctxt).kind()
+            else {
+                continue;
+            };
+            let moved_projection =
+                LifetimeProjection::new(labelled, GeneralizedLifetime::from(*region), None, ctxt)
+                    .map(PcgLifetimeProjectionLike::to_pcg_lifetime_projection);
+            let passed_on = |source: &LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>| {
+                *source == old_projection || Some(*source) == moved_projection
+            };
             let mut replaced = Vec::new();
             for edge in self.pcg.borrows_graph().edges() {
                 match edge.kind {
                     BorrowPcgEdgeKind::BorrowFlow(flow)
                         if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
-                            && (flow.long() == old_projection
-                                || flow.long().base == PlaceOrConst::Place(labelled.into()))
+                            && passed_on(&flow.long())
                             && flow.short().base() == new_projection.base() =>
                     {
                         replaced.push((edge.to_owned_edge(), None));
                     }
                     BorrowPcgEdgeKind::Aggregate(aggregate)
                         if aggregate.target().base() == new_projection.base()
-                            && aggregate.sources().iter().any(|source| {
-                                *source == old_projection
-                                    || source.base == PlaceOrConst::Place(labelled.into())
-                            }) =>
+                            && aggregate.sources().iter().any(passed_on) =>
                     {
                         let rest = aggregate
                             .sources_with_operand_indices()
-                            .filter(|(source, _)| {
-                                *source != old_projection
-                                    && source.base != PlaceOrConst::Place(labelled.into())
-                            })
+                            .filter(|(source, _)| !passed_on(source))
                             .collect::<Vec<_>>();
                         let rest = (!rest.is_empty()).then(|| {
                             BorrowPcgEdge::new(
