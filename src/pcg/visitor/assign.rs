@@ -293,9 +293,11 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
     /// is a part of it. What the borrows gave out moved on with the value, so it
     /// is the place that now holds it that gives it back when they expire.
     ///
-    /// The edge that passed the value's lifetime projection on is removed:
-    /// the assignment edge between the two places' projections, or the
-    /// operand's source of the aggregate edge. The removal and addition of
+    /// The edges that passed the value's lifetime projection on are removed:
+    /// the assignment edges from it into the new place's projections, or the
+    /// operand's source of the aggregate edges into them. A projection that
+    /// outlives several of the new place's (e.g. of regions the borrow checker
+    /// equates) has an edge into each of them. The removal and addition of
     /// each borrow are recorded in the same phase, which tells them apart
     /// from the borrow's expiry.
     fn redirect_borrows_of_moved(
@@ -348,12 +350,12 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                         if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
                             && (flow.long() == old_projection
                                 || flow.long().base == PlaceOrConst::Place(labelled.into()))
-                            && flow.short() == new_projection =>
+                            && flow.short().base() == new_projection.base() =>
                     {
                         replaced.push((edge.to_owned_edge(), None));
                     }
                     BorrowPcgEdgeKind::Aggregate(aggregate)
-                        if aggregate.target() == new_projection
+                        if aggregate.target().base() == new_projection.base()
                             && aggregate.sources().iter().any(|source| {
                                 *source == old_projection
                                     || source.base == PlaceOrConst::Place(labelled.into())
