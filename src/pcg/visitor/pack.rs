@@ -423,21 +423,19 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                 };
             }
-            // While the place is lent, e.g. borrowed, its future node stays:
-            // unblocking the place makes it current. Its own expansion or
-            // dereference does not lend it, and the dead projections of an
-            // expanded place are killed before the place is packed.
+            // While the place is borrowed, its future node stays: the end of
+            // the borrow restores the place, which makes it current. A place
+            // that is only dereferenced gets back what its referent's future
+            // node collects when the deref is removed. Keeping its future node
+            // would block that referent's borrowers if they also hold what
+            // flows into the referent's future node, as `n2` does after
+            // `n2 = Node { next: Some(&mut *r) }` with `r: &'a mut Node<'a>`.
             if let PcgNode::LifetimeProjection(rp) = p
                 && rp.is_future()
                 && fg
                     .get_edges_blocking(place.into(), ctxt.bc_ctxt())
                     .into_iter()
-                    .any(|e| {
-                        !matches!(
-                            e.kind,
-                            BorrowPcgEdgeKind::Deref(_) | BorrowPcgEdgeKind::BorrowPcgExpansion(_)
-                        )
-                    })
+                    .any(|edge| matches!(edge.kind, BorrowPcgEdgeKind::Borrow(_)))
             {
                 return ShouldKillNode::No;
             }
