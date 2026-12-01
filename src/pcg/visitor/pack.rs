@@ -222,8 +222,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             _ => None,
         };
         let kind = match edge.kind() {
-            // A future edge into a call's argument: the call's wand needs the
-            // contents there.
+            // A future edge out of a call's post-state: the call's wand needs
+            // the contents there.
             BorrowPcgEdgeKind::BorrowFlow(flow)
                 if flow.kind().is_future_from_borrow()
                     || flow.kind().is_future_from_expansion() =>
@@ -232,7 +232,10 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     return None;
                 };
                 let blocked = flow.long().with_base(base);
-                if blocked.is_future() || flow.short().is_future() || !self.feeds_call(blocked) {
+                if blocked.is_future()
+                    || flow.short().is_future()
+                    || !self.is_wand_post_state(blocked)
+                {
                     return None;
                 }
                 if flow.kind().is_future_from_borrow() {
@@ -316,49 +319,25 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         Some(BorrowPcgEdge::new(kind, edge.conditions().clone()))
     }
 
-    /// Whether what `node` holds flows on into a call's post-state that
-    /// another argument flows into, whose wand takes it back when the call's
-    /// borrows expire.
-    fn feeds_call(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
-        let mut seen: HashSet<LocalNode<'tcx>> = HashSet::default();
-        let mut todo: Vec<LocalNode<'tcx>> = vec![PcgNode::LifetimeProjection(node)];
-        while let Some(node) = todo.pop() {
-            if !seen.insert(node) {
-                continue;
-            }
-            for edge in self.pcg.borrow.graph.edges() {
-                if !edge
-                    .blocked_by_nodes(self.ctxt)
-                    .any(|blocking| blocking == node)
-                {
-                    continue;
-                }
-                if matches!(
-                    edge.kind(),
-                    BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
-                        FunctionCallOrLoop::FunctionCall(_)
-                    ))
-                ) {
-                    let local = |node: PcgNode<'tcx>| match node.as_local_node() {
-                        Some(PcgNode::LifetimeProjection(rp)) => Some(rp.base().local()),
-                        _ => None,
-                    };
-                    let output = local(node.into());
-                    if edge
-                        .blocked_nodes(self.ctxt)
-                        .any(|input| local(input).is_some_and(|l| Some(l) != output))
-                    {
-                        return true;
-                    }
-                    continue;
-                }
-                todo.extend(
-                    edge.blocked_nodes(self.ctxt)
-                        .filter_map(|n| n.as_local_node()),
-                );
-            }
-        }
-        false
+    /// Whether `node` is the post-state of a call's argument that another
+    /// argument flows into, which the call's wand takes.
+    fn is_wand_post_state(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
+        let local = |node: PcgNode<'tcx>| match node.as_local_node() {
+            Some(PcgNode::LifetimeProjection(rp)) => Some(rp.base().local()),
+            _ => None,
+        };
+        let post_state = node.base().local();
+        self.pcg.borrow.graph.edges().any(|edge| {
+            matches!(
+                edge.kind(),
+                BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_)))
+            ) && edge
+                .blocked_by_nodes(self.ctxt)
+                .any(|output| output == PcgNode::LifetimeProjection(node))
+                && edge
+                    .blocked_nodes(self.ctxt)
+                    .any(|input| local(input).is_some_and(|l| l != post_state))
+        })
     }
 
     /// Cuts the delegations that keep a loan of `place` alive.
