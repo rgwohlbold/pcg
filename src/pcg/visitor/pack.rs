@@ -255,8 +255,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         Some((BorrowPcgEdge::new(kind, edge.conditions().clone()), blocked))
     }
 
-    /// Whether what `node` holds flows on into a call's edge, whose wands
-    /// take it back when the call's borrows expire.
+    /// Whether what `node` holds flows on into a call's post-state that
+    /// another argument flows into, whose wand takes it back when the call's
+    /// borrows expire.
     fn feeds_call(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
         let mut seen: HashSet<LocalNode<'tcx>> = HashSet::default();
         let mut todo: Vec<LocalNode<'tcx>> = vec![PcgNode::LifetimeProjection(node)];
@@ -277,7 +278,18 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         FunctionCallOrLoop::FunctionCall(_)
                     ))
                 ) {
-                    return true;
+                    let local = |node: PcgNode<'tcx>| match node.as_local_node() {
+                        Some(PcgNode::LifetimeProjection(rp)) => Some(rp.base().local()),
+                        _ => None,
+                    };
+                    let output = local(node.into());
+                    if edge
+                        .blocked_nodes(self.ctxt)
+                        .any(|input| local(input).is_some_and(|l| Some(l) != output))
+                    {
+                        return true;
+                    }
+                    continue;
                 }
                 todo.extend(
                     edge.blocked_nodes(self.ctxt)
