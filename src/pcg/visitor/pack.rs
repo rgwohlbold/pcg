@@ -9,6 +9,7 @@ use crate::{
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
         edge::{
+            abstraction::FunctionCallOrLoop,
             borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
@@ -17,11 +18,13 @@ use crate::{
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
         region_projection::{LocalLifetimeProjection, PcgRegion, PlaceOrConst},
     },
+    coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
         CapabilityKind, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
+    rustc_interface::middle::{mir, ty},
     utils::{
         DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place,
         data_structures::{HashMap, HashSet},
@@ -171,7 +174,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         &reason,
                     )?;
                     if let Some((give_back, receiver)) = give_back
-                        && self.is_blocking(receiver)
+                        && self.feeds_call(receiver)
                     {
                         self.record_and_apply_action(
                             BorrowPcgAction::add_edge(
@@ -253,12 +256,37 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         Some((BorrowPcgEdge::new(kind, edge.conditions().clone()), blocked))
     }
 
-    /// Whether `node` is the blocking end of an edge in the graph.
-    fn is_blocking(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
-        self.pcg.borrow.graph.edges().any(|edge| {
-            edge.blocked_by_nodes(self.ctxt)
-                .any(|blocking| blocking == PcgNode::LifetimeProjection(node))
-        })
+    /// Whether what `node` holds flows on into a call's edge, whose wands
+    /// take it back when the call's borrows expire.
+    fn feeds_call(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
+        let mut seen: HashSet<LocalNode<'tcx>> = HashSet::default();
+        let mut todo: Vec<LocalNode<'tcx>> = vec![PcgNode::LifetimeProjection(node)];
+        while let Some(node) = todo.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for edge in self.pcg.borrow.graph.edges() {
+                if !edge
+                    .blocked_by_nodes(self.ctxt)
+                    .any(|blocking| blocking == node)
+                {
+                    continue;
+                }
+                if matches!(
+                    edge.kind(),
+                    BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
+                        FunctionCallOrLoop::FunctionCall(_)
+                    ))
+                ) {
+                    return true;
+                }
+                todo.extend(
+                    edge.blocked_nodes(self.ctxt)
+                        .filter_map(|n| n.as_local_node()),
+                );
+            }
+        }
+        false
     }
 
     /// Cuts the delegations that keep a loan of `place` alive.
@@ -483,15 +511,36 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 }
                 reached
             };
+            // Also the nodes of another argument whose lifetime is behind a
+            // reference, which the caller sees after the return: `*x` after
+            // `*x = y` holds what the caller lent `y`.
+            let arg_count = ctxt.body().arg_count;
+            let visible_to = |remote: mir::Local, node: &PcgNode<'tcx>| {
+                let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
+                    return false;
+                };
+                let local = rp.base().local();
+                local != remote
+                    && rp.base().is_current()
+                    && (1..=arg_count).contains(&local.as_usize())
+                    && behind_reference(
+                        ctxt.body().local_decls[local].ty,
+                        rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt),
+                        ctxt.tcx(),
+                    )
+            };
             let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
             let mut remote_locals: HashSet<mir::Local> = HashSet::default();
+            let mut visible: HashSet<PcgNode<'tcx>> = HashSet::default();
             for node in fg.nodes(ctxt).iter() {
                 if let Ok(rp) = node.try_into_lifetime_projection()
                     && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
                         rp.base().maybe_remote_current_place()
                 {
                     remote_locals.insert(remote.local);
-                    depended_on.extend(reach(*node));
+                    let reached = reach(*node);
+                    visible.extend(reached.iter().filter(|n| visible_to(remote.local, n)));
+                    depended_on.extend(reached);
                 }
             }
             let pending = depended_on
@@ -506,24 +555,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     _ => false,
                 })
                 .collect::<HashSet<_>>();
-            // Also those whose region outlives a region of the signature, e.g.
-            // what `*x = y` stores behind an argument: the caller sees it.
-            let universal = ctxt.bc().input_facts().universal_region.clone();
-            let caller_visible = |node: &PcgNode<'tcx>| {
-                let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
-                    return false;
-                };
-                match rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt) {
-                    GeneralizedLifetime::Region(region) => universal.iter().any(|&u| {
-                        ctxt.bc()
-                            .outlives(region, PcgRegion::RegionVid(u.into()), location)
-                    }),
-                    // The caller chooses the regions in a type parameter.
-                    _ => true,
-                }
-            };
-            // The pending nodes and those from which one is reachable, found by
-            // one search back from the pending nodes. Every node reachable from
+            let kept = |node: &PcgNode<'tcx>| pending.contains(node) || visible.contains(node);
+            // The kept nodes and those from which one is reachable, found by
+            // one search back from the kept nodes. Every node reachable from
             // one in `depended_on` is in it, so its edges are all it takes.
             let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
             for &node in &depended_on {
@@ -536,7 +570,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             let mut reaching = depended_on
                 .iter()
                 .copied()
-                .filter(|node| pending.contains(node))
+                .filter(kept)
                 .collect::<HashSet<_>>();
             let mut todo = reaching.iter().copied().collect::<Vec<_>>();
             while let Some(node) = todo.pop() {
@@ -548,7 +582,6 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             }
             reaching
                 .into_iter()
-                .chain(depended_on.iter().copied().filter(|node| caller_visible(node)))
                 .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
                 .collect::<HashSet<_>>()
         };
@@ -763,4 +796,29 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         }
         edges_to_remove
     }
+}
+
+/// Whether `lifetime` occurs behind a reference in `ty`, where the caller sees
+/// what an argument of type `ty` holds after the call.
+fn behind_reference<'tcx>(
+    ty: ty::Ty<'tcx>,
+    lifetime: GeneralizedLifetime<'tcx>,
+    tcx: ty::TyCtxt<'tcx>,
+) -> bool {
+    ty.walk().any(|arg| {
+        let Some(ty) = arg.as_type() else {
+            return false;
+        };
+        let ty::TyKind::Ref(_, referent, _) = ty.kind() else {
+            return false;
+        };
+        referent.walk().any(|arg| match lifetime {
+            GeneralizedLifetime::Region(region) => arg
+                .as_region()
+                .is_some_and(|r| PcgRegion::from(r) == region),
+            GeneralizedLifetime::RegionsIn(opaque) => {
+                arg.as_type().is_some_and(|t| t == opaque.ty(tcx))
+            }
+        })
+    })
 }
