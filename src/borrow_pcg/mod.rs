@@ -19,4 +19,4 @@ pub use abstraction::{
     FunctionShapeInput, FunctionShapeNode, FunctionShapeOutput, MakeFunctionShapeError,
 };
 pub use domain::{AbstractionInputTarget, AbstractionOutputTarget};
-pub use visitor::GeneralizedLifetime;
+pub use visitor::{GeneralizedLifetime, generalized_lifetime_occurrences};

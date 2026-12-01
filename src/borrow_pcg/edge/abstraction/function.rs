@@ -15,7 +15,10 @@ use crate::{
         },
         has_pcs_elem::{LabelLifetimeProjectionResult, PlaceLabeller},
         region_projection::{LifetimeProjectionLabel, PcgRegion},
-        visitor::{GeneralizedLifetime, OpaqueTy, extract_generalized_lifetimes},
+        visitor::{
+            GeneralizedLifetime, OpaqueTy, extract_generalized_lifetimes,
+            generalized_lifetime_occurrences,
+        },
     },
     coupling::CoupledEdgeKind,
     pcg::PcgNodeWithPlace,
@@ -454,17 +457,26 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
     ) -> HashMap<GeneralizedLifetime<'tcx>, GeneralizedLifetime<'tcx>> {
         use crate::borrow_pcg::visitor::extract_generalized_lifetimes;
         let mut map = HashMap::default();
-        for (call_ty, sig_ty) in call_tys.iter().zip(normalized_sig.inputs().iter()) {
-            let call_regions = extract_generalized_lifetimes(*call_ty, None);
-            let sig_regions = extract_generalized_lifetimes(*sig_ty, None);
+        let pairs = call_tys
+            .iter()
+            .copied()
+            .zip(normalized_sig.inputs().iter().copied())
+            .chain(std::iter::once((call_result_ty, normalized_sig.output())));
+        for (call_ty, sig_ty) in pairs {
+            let call_regions = extract_generalized_lifetimes(call_ty, None);
+            let sig_regions = extract_generalized_lifetimes(sig_ty, None);
             for (call_r, sig_r) in call_regions.iter().zip(sig_regions.iter()) {
                 map.insert(*call_r, *sig_r);
             }
-        }
-        let call_result_regions = extract_generalized_lifetimes(call_result_ty, None);
-        let sig_result_regions = extract_generalized_lifetimes(normalized_sig.output(), None);
-        for (call_r, sig_r) in call_result_regions.iter().zip(sig_result_regions.iter()) {
-            map.insert(*call_r, *sig_r);
+            // The lists above leave out repeated lifetimes, so they do not line
+            // up where the signature repeats one the call site does not, e.g.
+            // `&'a mut S<'a>` at `&'1 mut S<'2>`. Where both types have the
+            // same shape, the regions at each position correspond.
+            let call_regions = generalized_lifetime_occurrences(call_ty);
+            let sig_regions = generalized_lifetime_occurrences(sig_ty);
+            if call_regions.len() == sig_regions.len() {
+                map.extend(call_regions.into_iter().zip(sig_regions));
+            }
         }
         map
     }
