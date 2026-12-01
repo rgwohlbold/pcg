@@ -7,7 +7,7 @@ use crate::{
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
-        edge_data::EdgeData,
+        edge_data::{EdgeData, LabelNodePredicate},
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
     },
     owned_pcg::RepackGuide,
@@ -158,6 +158,28 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                    // A future node is made current before the edges into it
+                    // are removed, so that what flows into it is handed on.
+                    let future_nodes = borrow_pcg_edge
+                        .blocked_by_nodes(ctxt)
+                        .filter_map(|node| match node {
+                            PcgNode::LifetimeProjection(rp) if rp.is_future() => Some(rp),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !future_nodes.is_empty() {
+                        for rp in future_nodes {
+                            self.record_and_apply_action(
+                                BorrowPcgAction::label_lifetime_projection(
+                                    LabelNodePredicate::equals_lifetime_projection(rp),
+                                    None,
+                                    "A dead future node becomes current before it is removed",
+                                )
+                                .into(),
+                            )?;
+                        }
+                        continue;
+                    }
                     let borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
                     self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
