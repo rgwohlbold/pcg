@@ -149,8 +149,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             ctxt,
         )?;
         let mut removed_edges = Vec::new();
-        // The nodes that hold what a removed call's wand gave back.
-        let mut given_back = HashSet::default();
+        // The nodes that hold what a removed call's wand returned.
+        let mut returned_by_wand = HashSet::default();
         loop {
             iteration += 1;
             let edges_to_remove = self.identify_leaf_edges_to_remove(for_place);
@@ -170,38 +170,26 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
-                    let give_back = self.give_back_edge(&borrow_pcg_edge);
-                    let pass_on = self.pass_on_edge(&borrow_pcg_edge, &mut given_back);
+                    let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
                         &reason,
                     )?;
-                    // It only states the move: the nodes it connects stay
-                    // where they are, and it would join the edge it replaces
-                    // in a cycle where that edge is kept on another branch.
-                    if let Some(pass_on) = pass_on {
+                    // Added only to state the move, and removed again so that
+                    // it cannot form a cycle with an edge kept on another branch.
+                    if let Some(returning) = returning {
                         self.record_and_apply_action(
                             BorrowPcgAction::add_edge(
-                                pass_on.clone(),
-                                "Pass on what a call's wand gave back",
+                                returning.clone(),
+                                "Return the contents of a removed edge's blocking node",
                             )
                             .into(),
                         )?;
                         self.record_and_apply_action(
                             BorrowPcgAction::remove_edge(
-                                pass_on,
-                                "Passed on what a call's wand gave back".to_owned(),
-                            )
-                            .into(),
-                        )?;
-                    }
-                    if let Some((give_back, receiver)) = give_back
-                        && self.feeds_call(receiver)
-                    {
-                        self.record_and_apply_action(
-                            BorrowPcgAction::add_edge(
-                                give_back,
-                                "Give back what a removed future edge moved",
+                                returning,
+                                "Returned the contents of a removed edge's blocking node"
+                                    .to_owned(),
                             )
                             .into(),
                         )?;
@@ -222,77 +210,65 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         }
     }
 
-    /// For a future edge, the edge that gives its blocked node back what its
-    /// blocking node took, as an unblock graph does (see `lender_again` and
-    /// `reexpansion`), and that node: a reborrow's equals edge for a borrow's
-    /// future edge, the expansion into the part for an expansion's.
-    fn give_back_edge(
+    /// The edge to add after removing `edge` so that the contents of its
+    /// blocking node go back to its blocked node, or `None` if they stay.
+    fn returning_edge(
         &self,
         edge: &BorrowPcgEdge<'tcx>,
-    ) -> Option<(BorrowPcgEdge<'tcx>, LocalLifetimeProjection<'tcx>)> {
-        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
-            return None;
-        };
-        let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
-            return None;
-        };
-        let blocked = flow.long().with_base(base);
-        if blocked.is_future() || flow.short().is_future() {
-            return None;
-        }
-        let kind = if flow.kind().is_future_from_borrow() {
-            BorrowFlowEdge::new(
-                flow.short().into(),
-                blocked,
-                BorrowFlowEdgeKind::BorrowOutlives {
-                    regions_equal: true,
-                },
-            )
-            .into()
-        } else if flow.kind().is_future_from_expansion() {
-            // Only for the last part, so that the expansion does not block
-            // the parts that the projection still blocks.
-            let parts = self
-                .pcg
-                .borrow
-                .graph
-                .edges()
-                .filter(|other| {
-                    matches!(other.kind(), BorrowPcgEdgeKind::BorrowFlow(other)
-                        if other.kind().is_future_from_expansion()
-                            && other.short() == flow.short())
-                })
-                .count();
-            if parts != 1 {
-                return None;
-            }
-            BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
-                base: flow.short(),
-                expansion: vec![blocked],
-                guide: None,
-            })
-            .into()
-        } else {
-            return None;
-        };
-        Some((BorrowPcgEdge::new(kind, edge.conditions().clone()), blocked))
-    }
-
-    /// For the removal of `edge`, the edge that passes on what a call's wand
-    /// gave back towards the lender, as an unblock graph does: the inputs of a
-    /// call with a wand get it, a reborrow gives it to its referent
-    /// (`lender_again`) and the parts of an earlier version to that version
-    /// (`reassembly`). Tracks the nodes that hold it in `given_back`.
-    fn pass_on_edge(
-        &self,
-        edge: &BorrowPcgEdge<'tcx>,
-        given_back: &mut HashSet<LocalLifetimeProjection<'tcx>>,
+        returned_by_wand: &mut HashSet<LocalLifetimeProjection<'tcx>>,
     ) -> Option<BorrowPcgEdge<'tcx>> {
         let local = |node: PcgNode<'tcx>| match node.as_local_node() {
             Some(PcgNode::LifetimeProjection(rp)) => Some(rp),
             _ => None,
         };
-        match edge.kind() {
+        let kind = match edge.kind() {
+            // A future edge into a call's argument: the call's wand needs the
+            // contents there.
+            BorrowPcgEdgeKind::BorrowFlow(flow)
+                if flow.kind().is_future_from_borrow()
+                    || flow.kind().is_future_from_expansion() =>
+            {
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+                    return None;
+                };
+                let blocked = flow.long().with_base(base);
+                if blocked.is_future() || flow.short().is_future() || !self.feeds_call(blocked) {
+                    return None;
+                }
+                if flow.kind().is_future_from_borrow() {
+                    BorrowFlowEdge::new(
+                        flow.short().into(),
+                        blocked,
+                        BorrowFlowEdgeKind::BorrowOutlives {
+                            regions_equal: true,
+                        },
+                    )
+                    .into()
+                } else {
+                    // Only for the last part: the projection still blocks the others.
+                    let parts = self
+                        .pcg
+                        .borrow
+                        .graph
+                        .edges()
+                        .filter(|other| {
+                            matches!(other.kind(), BorrowPcgEdgeKind::BorrowFlow(other)
+                                if other.kind().is_future_from_expansion()
+                                    && other.short() == flow.short())
+                        })
+                        .count();
+                    if parts != 1 {
+                        return None;
+                    }
+                    BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
+                        base: flow.short(),
+                        expansion: vec![blocked],
+                        guide: None,
+                    })
+                    .into()
+                }
+            }
+            // A call with a wand: its inputs hold what the wand returns.
             BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_))) => {
                 let inputs = edge
                     .blocked_nodes(self.ctxt)
@@ -302,39 +278,42 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .blocked_by_nodes(self.ctxt)
                     .filter_map(|node| local(node.into()))
                     .collect::<Vec<_>>();
-                // A call has a wand if something flows between places: into
-                // its result, or from one argument into another.
+                // Something flows between places: into the result, or from one
+                // argument into another.
                 let has_wand = inputs.iter().any(|input| {
                     outputs
                         .iter()
                         .any(|output| input.base().local() != output.base().local())
                 });
                 if has_wand {
-                    given_back.extend(inputs);
+                    returned_by_wand.extend(inputs);
                 }
-                None
+                return None;
             }
-            BorrowPcgEdgeKind::BorrowFlow(flow) if given_back.contains(&flow.short()) => {
-                let pass_on = UnblockGraph::lender_again(edge)?;
-                given_back.extend(
-                    pass_on
+            // A reborrow or expansion holding what a wand returned: the
+            // contents continue towards the lender.
+            BorrowPcgEdgeKind::BorrowFlow(flow) if returned_by_wand.contains(&flow.short()) => {
+                let returning = UnblockGraph::lender_again(edge)?;
+                returned_by_wand.extend(
+                    returning
                         .blocked_by_nodes(self.ctxt)
                         .filter_map(|n| local(n.into())),
                 );
-                Some(pass_on)
+                return Some(returning);
             }
             BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
                 expansion,
             )) if expansion
                 .expansion
                 .iter()
-                .any(|part| given_back.contains(part)) =>
+                .any(|part| returned_by_wand.contains(part)) =>
             {
-                given_back.insert(expansion.base);
-                UnblockGraph::reassembly(edge)
+                returned_by_wand.insert(expansion.base);
+                return UnblockGraph::reassembly(edge);
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(BorrowPcgEdge::new(kind, edge.conditions().clone()))
     }
 
     /// Whether what `node` holds flows on into a call's post-state that
