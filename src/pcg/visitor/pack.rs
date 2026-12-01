@@ -4,6 +4,7 @@ use super::PcgError;
 use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
+        GeneralizedLifetime,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
@@ -15,6 +16,7 @@ use crate::{
         CapabilityKind, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
+    rustc_interface::middle::mir,
     utils::{
         DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place,
         data_structures::{HashMap, HashSet},
@@ -427,6 +429,85 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 .collect::<HashSet<_>>()
         };
 
+        // Lifetime projections that hold what another argument stores behind a
+        // reference in an argument (`*x = y`), kept until the return.
+        let stored_in_argument: HashSet<PcgNode<'tcx>> = {
+            let fg = self.pcg.borrow.graph.frozen_graph();
+            let arg_count = ctxt.body().arg_count;
+            let reach = |start: PcgNode<'tcx>| {
+                let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
+                let mut todo = vec![start];
+                while let Some(node) = todo.pop() {
+                    for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                        for blocking in edge.blocked_by_nodes(ctxt) {
+                            let blocking: PcgNode<'tcx> = blocking.into();
+                            if reached.insert(blocking) {
+                                todo.push(blocking);
+                            }
+                        }
+                    }
+                }
+                reached
+            };
+            let local_lifetime_projections = |nodes: HashSet<PcgNode<'tcx>>| {
+                nodes
+                    .into_iter()
+                    .filter(|node| {
+                        matches!(node.as_local_node(), Some(PcgNode::LifetimeProjection(_)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let remotes = fg
+                .nodes(ctxt)
+                .iter()
+                .filter_map(|node| {
+                    let rp = node.try_into_lifetime_projection().ok()?;
+                    let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
+                        rp.base().maybe_remote_current_place()
+                    else {
+                        return None;
+                    };
+                    Some((
+                        *node,
+                        remote.local,
+                        rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let mut stored = HashSet::default();
+            let mut targets = HashSet::default();
+            for &(node, remote_local, _) in &remotes {
+                let reached = local_lifetime_projections(reach(node));
+                let into_other_argument = reached
+                    .iter()
+                    .filter_map(|node| {
+                        let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
+                            return None;
+                        };
+                        let place = rp.base().place();
+                        ((1..=arg_count).contains(&place.local.as_usize())
+                            && place.local != remote_local
+                            && place
+                                .projection
+                                .iter()
+                                .any(|elem| matches!(elem, mir::ProjectionElem::Deref)))
+                        .then(|| (place.local, rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt)))
+                    })
+                    .collect::<Vec<_>>();
+                if !into_other_argument.is_empty() {
+                    targets.extend(into_other_argument);
+                    stored.extend(reached);
+                }
+            }
+            // Also keep what the argument held there before.
+            for &(node, remote_local, region) in &remotes {
+                if targets.contains(&(remote_local, region)) {
+                    stored.extend(local_lifetime_projections(reach(node)));
+                }
+            }
+            stored
+        };
+
         let should_kill_node = |p: LocalNode<'tcx>, fg: &FrozenGraphRef<'slf, 'tcx>| {
             let place = match p {
                 PcgNode::Place(p) => p,
@@ -434,6 +515,11 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             };
             if !ancestor_predicate_allows_killing(p)
                 || (matches!(p, PcgNode::LifetimeProjection(_)) && owed.contains(&PcgNode::from(p)))
+            {
+                return ShouldKillNode::No;
+            }
+            if matches!(p, PcgNode::LifetimeProjection(_))
+                && stored_in_argument.contains(&PcgNode::from(p))
             {
                 return ShouldKillNode::No;
             }
@@ -533,6 +619,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 if !ancestor_predicate_allows_killing(expansion.base())
                     || (matches!(expansion.base(), PcgNode::LifetimeProjection(_))
                         && owed.contains(&PcgNode::from(expansion.base())))
+                    || (matches!(expansion.base(), PcgNode::LifetimeProjection(_))
+                        && stored_in_argument.contains(&PcgNode::from(expansion.base())))
                     || is_joined_at_collapse(expansion)
                 {
                     return ShouldPackEdge::No;
