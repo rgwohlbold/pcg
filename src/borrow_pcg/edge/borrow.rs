@@ -273,17 +273,17 @@ impl<'tcx> BorrowEdge<'tcx> {
         borrow
     }
 
-    /// The same borrow, assigned to the current reference `assigned_ref`,
-    /// held by the current place `holder` if any, e.g. after the reference
-    /// it was assigned to is moved there.
+    /// The same borrow, assigned to the reference `assigned_ref`, held by
+    /// the place `holder` if any, e.g. after the reference it was assigned to
+    /// is moved there.
     pub(crate) fn reassigned(
         &self,
-        assigned_ref: Place<'tcx>,
-        holder: Option<Place<'tcx>>,
+        assigned_ref: MaybeLabelledPlace<'tcx>,
+        holder: Option<MaybeLabelledPlace<'tcx>>,
     ) -> Self {
         Self {
-            assigned_ref: assigned_ref.into(),
-            holder: holder.map(Into::into),
+            assigned_ref,
+            holder,
             assigned_lifetime_projection_label: None,
             ..self.clone()
         }
