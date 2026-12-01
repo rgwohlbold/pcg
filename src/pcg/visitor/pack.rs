@@ -325,13 +325,19 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         if borrow.holder().is_none() {
             return edge;
         }
+        // The holder's projection may carry the label of an earlier version,
+        // e.g. from before the holder was lent, while the aggregate edge leads
+        // into its current one: the redirect matches borrows by their holder
+        // place too (see `redirect_borrows_held_by_aggregate_target`).
         let holder = borrow.assigned_lifetime_projection(ctxt);
         self.pcg
             .borrows_graph()
             .edges()
             .find(|candidate| {
                 matches!(candidate.kind, BorrowPcgEdgeKind::Aggregate(aggregate)
-                    if aggregate.target() == holder)
+                    if aggregate.target().base() == holder.base()
+                        && aggregate.target().region_idx == holder.region_idx
+                        && aggregate.target().label().is_none())
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .unwrap_or(edge)
