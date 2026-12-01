@@ -21,7 +21,7 @@ use crate::{
     coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
-        CapabilityKind, PcgNode, PcgRefLike,
+        CapabilityKind, MaybeHasLocation, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
     rustc_interface::middle::{mir, ty},
@@ -170,7 +170,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                    let borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
                     let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
+                    self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
                         &reason,
@@ -308,6 +310,110 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .blocked_nodes(self.ctxt)
                     .any(|input| local(input).is_some_and(|l| l != post_state))
         })
+    }
+
+    /// The aggregate edge into the holder of `edge`, if `edge` is a borrow
+    /// whose reference is a part of its holder and such an edge exists: it is
+    /// removed first, since removing it takes the holder apart into the
+    /// aggregate's operands, one of which then holds the reference (see
+    /// `redirect_borrows_held_by_aggregate_target`). Otherwise `edge`.
+    fn aggregate_into_holder_first(&self, edge: BorrowPcgEdge<'tcx>) -> BorrowPcgEdge<'tcx> {
+        let ctxt = self.ctxt;
+        let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
+            return edge;
+        };
+        if borrow.holder().is_none() {
+            return edge;
+        }
+        let holder = borrow.assigned_lifetime_projection(ctxt);
+        self.pcg
+            .borrows_graph()
+            .edges()
+            .find(|candidate| {
+                matches!(candidate.kind, BorrowPcgEdgeKind::Aggregate(aggregate)
+                    if aggregate.target() == holder)
+            })
+            .map(BorrowPcgEdgeLike::to_owned_edge)
+            .unwrap_or(edge)
+    }
+
+    /// Before `edge`, an aggregate edge into a current lifetime projection,
+    /// is removed: moves the mutable borrows held by the target's place,
+    /// whose reference is a part of it, to the operand of the aggregate that
+    /// the reference is a part of. Removing the edge gives the operands back
+    /// what they put into the target, the reference with it, so it is the
+    /// operand that gives back what the borrow gave out when it expires.
+    fn redirect_borrows_held_by_aggregate_target(
+        &mut self,
+        edge: &BorrowPcgEdge<'tcx>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() else {
+            return Ok(());
+        };
+        let target = aggregate.target();
+        let (None, MaybeLabelledPlace::Current(target_place)) = (target.label(), target.base())
+        else {
+            return Ok(());
+        };
+        let operands = aggregate
+            .sources_with_operand_indices()
+            .filter_map(|(source, index)| Some((index?, source.base().as_local_place()?)))
+            .collect::<Vec<_>>();
+        let borrows = self
+            .pcg
+            .borrows_graph()
+            .edges()
+            .filter_map(|edge| match edge.kind {
+                BorrowPcgEdgeKind::Borrow(borrow)
+                    if borrow.is_mut()
+                        && borrow.holder() == Some(MaybeLabelledPlace::Current(target_place)) =>
+                {
+                    Some((borrow.clone(), edge.conditions.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (borrow, conditions) in borrows {
+            let MaybeLabelledPlace::Current(assigned) = borrow.assigned_ref() else {
+                continue;
+            };
+            // The part of the target's place that the reference is in: a
+            // field, of the variant for an enum, which is an operand.
+            let mut rest = &assigned.projection[target_place.projection.len()..];
+            if let Some(mir::ProjectionElem::Downcast(..)) = rest.first() {
+                rest = &rest[1..];
+            }
+            let Some((mir::ProjectionElem::Field(field, _), rest)) = rest.split_first() else {
+                continue;
+            };
+            let Some(&(_, operand)) = operands.iter().find(|(index, _)| *index == field.index())
+            else {
+                continue;
+            };
+            let mut reference = operand.place();
+            for elem in rest {
+                reference = reference.project_deeper(*elem, ctxt)?;
+            }
+            let reference = MaybeLabelledPlace::new(reference, operand.location());
+            let holder = (!rest.is_empty()).then_some(operand);
+            let redirected = borrow.reassigned(reference, holder);
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
+                    "redirect the borrows held by an aggregate's target",
+                )
+                .into(),
+            )?;
+            self.record_and_apply_action(
+                BorrowPcgAction::add_edge(
+                    BorrowPcgEdge::new(redirected.into(), conditions),
+                    "redirect the borrows held by an aggregate's target",
+                )
+                .into(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Cuts the delegations that keep a loan of `place` alive.
