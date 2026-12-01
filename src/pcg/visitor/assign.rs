@@ -398,6 +398,53 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     _ => {}
                 }
             }
+            // A reference moved into another reference: the lender's future
+            // node gets back what the new reference's projection of the
+            // lender's region in its referent holds. (One moved into a place
+            // that holds it gets its edge by the aggregate's bookkeeping.)
+            let lender_futures = self
+                .pcg
+                .borrows_graph()
+                .edges()
+                .filter_map(|edge| match edge.kind {
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if flow.kind().is_future_from_borrow()
+                            && flow.short().is_future()
+                            && flow.short().base() == borrow.blocked_place =>
+                    {
+                        let source = if new_holder.is_some() {
+                            None
+                        } else {
+                            assigned
+                                .lifetime_projections(ctxt)
+                                .into_iter()
+                                .nth(
+                                    crate::rustc_interface::index::Idx::index(
+                                        flow.short().region_idx,
+                                    ) + 1,
+                                )
+                                .map(|rp| rp.to_pcg_lifetime_projection())
+                        };
+                        let source = source.filter(|source| *source != flow.long())?;
+                        Some((
+                            edge.to_owned_edge(),
+                            BorrowPcgEdge::new(
+                                BorrowFlowEdge::new(source, flow.short(), flow.kind()).into(),
+                                edge.conditions.clone(),
+                            ),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for (edge, new_edge) in lender_futures {
+                self.record_and_apply_action(
+                    BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value").into(),
+                )?;
+                self.record_and_apply_action(
+                    BorrowPcgAction::add_edge(new_edge, "redirect borrows of moved value").into(),
+                )?;
+            }
             for (edge, rest) in replaced {
                 self.record_and_apply_action(
                     BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value").into(),

@@ -13,7 +13,7 @@ use crate::{
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
         },
-        edge_data::EdgeData,
+        edge_data::{EdgeData, LabelNodePredicate},
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
         region_projection::{LocalLifetimeProjection, PcgRegion, PlaceOrConst},
         unblock_graph::UnblockGraph,
@@ -45,6 +45,23 @@ struct EdgesToRemove<'tcx> {
     deref_edges:
         HashMap<MaybeLabelledPlace<'tcx>, WithReason<HashSet<Conditioned<DerefEdge<'tcx>>>>>,
     other_edges: Vec<WithReason<BorrowPcgEdge<'tcx>>>,
+}
+
+/// What a removed future node owes a lender it flowed into: what the lender
+/// gets back from the reference of the borrow that lent it (see
+/// `pass_past_future_node`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Debt<'tcx> {
+    lender: LocalLifetimeProjection<'tcx>,
+    reference: Place<'tcx>,
+    holder: Option<Place<'tcx>>,
+}
+
+/// A step that passes on what flowed into a removed future node.
+#[derive(Clone, PartialEq, Eq)]
+enum PassStep<'tcx> {
+    MakeCurrent(LocalLifetimeProjection<'tcx>),
+    PassOn(BorrowPcgEdge<'tcx>),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -176,7 +193,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     let give_back = self.give_back_edge(&borrow_pcg_edge);
                     let pass_on = self.pass_on_edge(&borrow_pcg_edge, &mut given_back);
                     let passed_past_future =
-                        self.pass_past_future_node(&borrow_pcg_edge, &mut owed);
+                        self.pass_past_future_node(&borrow_pcg_edge, &removed_edges, &mut owed);
                     self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
@@ -201,21 +218,34 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                         )?;
                     }
-                    for pass_on in passed_past_future {
-                        self.record_and_apply_action(
-                            BorrowPcgAction::add_edge(
-                                pass_on.clone(),
-                                "Pass on what flowed into a removed future node",
-                            )
-                            .into(),
-                        )?;
-                        self.record_and_apply_action(
-                            BorrowPcgAction::remove_edge(
-                                pass_on,
-                                "Passed on what flowed into a removed future node".to_owned(),
-                            )
-                            .into(),
-                        )?;
+                    for step in passed_past_future {
+                        match step {
+                            PassStep::MakeCurrent(node) => self.record_and_apply_action(
+                                BorrowPcgAction::label_lifetime_projection(
+                                    LabelNodePredicate::equals_lifetime_projection(node),
+                                    None,
+                                    "A future node that passes on what flowed into it becomes current",
+                                )
+                                .into(),
+                            )?,
+                            PassStep::PassOn(pass_on) => {
+                                self.record_and_apply_action(
+                                    BorrowPcgAction::add_edge(
+                                        pass_on.clone(),
+                                        "Pass on what flowed into a removed future node",
+                                    )
+                                    .into(),
+                                )?;
+                                self.record_and_apply_action(
+                                    BorrowPcgAction::remove_edge(
+                                        pass_on,
+                                        "Passed on what flowed into a removed future node"
+                                            .to_owned(),
+                                    )
+                                    .into(),
+                                )?;
+                            }
+                        }
                     }
                     if let Some((give_back, receiver)) = give_back
                         && self.feeds_call(receiver)
@@ -359,23 +389,25 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         }
     }
 
-    /// For the removal of `edge`, the edges that pass on what flows into a
+    /// For the removal of `edge`, the steps that pass on what flows into a
     /// future node that is removed without becoming current to the lenders it
     /// flowed into, e.g. `(*r)|'a -> x|'a` for `r = &mut x` once `r|'a FUTURE`
-    /// is removed. Removing an edge from a future node into a lender records
-    /// what the future node owes the lender, and the reference whose borrow
-    /// lent it, in `owed`; one from a future node into another future node
-    /// passes on what the latter owes. Removing an edge into a future node
-    /// that owes something passes it on to the edge's source if the source is
-    /// that reference or its referent, else records that the source owes it.
+    /// is removed.
+    ///
+    /// Removing an edge from a future node into a lender records in `owed`
+    /// that the future node owes it, with the borrow that lent it. Removing an
+    /// edge into a future node that owes something passes the debt on to the
+    /// edge's source: if the source is that borrow's reference, its referent or
+    /// the place holding the reference, by an edge from the source into the
+    /// lender, made current first if it is a future node (it then takes from
+    /// its own borrowers); otherwise, if the source is a future node, it owes
+    /// the lender in turn.
     fn pass_past_future_node(
         &self,
         edge: &BorrowPcgEdge<'tcx>,
-        owed: &mut HashMap<
-            LocalLifetimeProjection<'tcx>,
-            Vec<(LocalLifetimeProjection<'tcx>, Place<'tcx>)>,
-        >,
-    ) -> Vec<BorrowPcgEdge<'tcx>> {
+        removed: &[BorrowPcgEdge<'tcx>],
+        owed: &mut HashMap<LocalLifetimeProjection<'tcx>, Vec<Debt<'tcx>>>,
+    ) -> Vec<PassStep<'tcx>> {
         let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
             return Vec::new();
         };
@@ -390,47 +422,63 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         };
         let source = flow.long().with_base(base);
         let target = flow.short();
-        let mut pass_on = Vec::new();
-        if let Some(debts) = owed.get(&target).cloned()
-            && target.is_future()
+        let mut steps = Vec::new();
+        if target.is_future()
+            && let Some(debts) = owed.get(&target).cloned()
         {
-            for (lender, reference) in debts {
-                let place = source.base().place();
-                if place == reference || place.is_deref_of(reference) {
-                    pass_on.push(BorrowPcgEdge::new(
+            let place = source.base().place();
+            for debt in debts {
+                let pays = place == debt.reference
+                    || place.is_deref_of(debt.reference)
+                    || debt.holder == Some(place);
+                if pays {
+                    let current = source.with_label(None, self.ctxt);
+                    if source.is_future() {
+                        steps.push(PassStep::MakeCurrent(source));
+                    }
+                    steps.push(PassStep::PassOn(BorrowPcgEdge::new(
                         BorrowFlowEdge::new(
-                            source.into(),
-                            lender,
+                            current.into(),
+                            debt.lender,
                             BorrowFlowEdgeKind::Future(FutureEdgeKind::FromBorrow),
                         )
                         .into(),
                         edge.conditions().clone(),
-                    ));
+                    )));
                 } else if source.is_future() {
-                    owed.entry(source).or_default().push((lender, reference));
+                    owed.entry(source).or_default().push(debt);
                 }
             }
         }
+        // The borrow that lent the lender may have been removed already in
+        // this cleanup.
         if source.is_future()
             && !target.is_future()
             && flow.kind().is_future_from_borrow()
-            && let Some(reference) =
-                self.pcg
-                    .borrow
-                    .graph
-                    .edges()
-                    .find_map(|other| match other.kind() {
-                        BorrowPcgEdgeKind::Borrow(borrow)
-                            if borrow.is_mut() && borrow.blocked_place() == target.base() =>
-                        {
-                            Some(borrow.assigned_ref().place())
-                        }
-                        _ => None,
-                    })
+            && let Some(debt) = self
+                .pcg
+                .borrow
+                .graph
+                .edges()
+                .map(|other| other.kind().clone())
+                .chain(removed.iter().map(|other| other.kind().clone()))
+                .find_map(|other| match other {
+                    BorrowPcgEdgeKind::Borrow(borrow)
+                        if borrow.is_mut() && borrow.blocked_place() == target.base() =>
+                    {
+                        Some(Debt {
+                            lender: target,
+                            reference: borrow.assigned_ref().place(),
+                            holder: borrow.holder().map(|holder| holder.place()),
+                        })
+                    }
+                    _ => None,
+                })
         {
-            owed.entry(source).or_default().push((target, reference));
+            owed.entry(source).or_default().push(debt);
         }
-        pass_on
+        steps.dedup_by(|a, b| a == b);
+        steps
     }
 
     /// Whether what `node` holds flows on into a call's post-state that
