@@ -319,8 +319,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         Some(BorrowPcgEdge::new(kind, edge.conditions().clone()))
     }
 
-    /// Whether `node` is the post-state of a call's argument that another
-    /// argument flows into, which the call's wand takes.
+    /// Whether `node` is on the left side of a call's wand: a post-state that
+    /// another argument flows into.
     fn is_wand_post_state(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
         let local = |node: PcgNode<'tcx>| match node.as_local_node() {
             Some(PcgNode::LifetimeProjection(rp)) => Some(rp.base().local()),
