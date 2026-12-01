@@ -6,11 +6,15 @@ use crate::{
     borrow_pcg::{
         GeneralizedLifetime,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
-        borrow_pcg_expansion::BorrowPcgExpansion,
-        edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
+        borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
+        edge::{
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+            deref::DerefEdge,
+            kind::BorrowPcgEdgeKind,
+        },
         edge_data::EdgeData,
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
-        region_projection::PcgRegion,
+        region_projection::{LocalLifetimeProjection, PcgRegion, PlaceOrConst},
     },
     owned_pcg::RepackGuide,
     pcg::{
@@ -22,6 +26,7 @@ use crate::{
         data_structures::{HashMap, HashSet},
         display::DisplayWithCompilerCtxt,
         maybe_old::MaybeLabelledPlace,
+        place::maybe_remote::MaybeRemotePlace,
     },
 };
 
@@ -159,10 +164,22 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                    let give_back = self.give_back_edge(&borrow_pcg_edge);
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
                         &reason,
                     )?;
+                    if let Some((give_back, receiver)) = give_back
+                        && self.is_blocking(receiver)
+                    {
+                        self.record_and_apply_action(
+                            BorrowPcgAction::add_edge(
+                                give_back,
+                                "Give back what a removed future edge moved",
+                            )
+                            .into(),
+                        )?;
+                    }
                     removed_edges.push(borrow_pcg_edge);
                 }
             }
@@ -177,6 +194,70 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 "Packing old and dead borrow leaves took more than {debug_iteration_limit} iterations"
             );
         }
+    }
+
+    /// For a future edge, the edge that gives its blocked node back what its
+    /// blocking node took, as an unblock graph does (see `lender_again` and
+    /// `reexpansion`), and that node: a reborrow's equals edge for a borrow's
+    /// future edge, the expansion into the part for an expansion's.
+    fn give_back_edge(
+        &self,
+        edge: &BorrowPcgEdge<'tcx>,
+    ) -> Option<(BorrowPcgEdge<'tcx>, LocalLifetimeProjection<'tcx>)> {
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return None;
+        };
+        let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+            return None;
+        };
+        let blocked = flow.long().with_base(base);
+        if blocked.is_future() || flow.short().is_future() {
+            return None;
+        }
+        let kind = if flow.kind().is_future_from_borrow() {
+            BorrowFlowEdge::new(
+                flow.short().into(),
+                blocked,
+                BorrowFlowEdgeKind::BorrowOutlives {
+                    regions_equal: true,
+                },
+            )
+            .into()
+        } else if flow.kind().is_future_from_expansion() {
+            // Only for the last part, so that the expansion does not block
+            // the parts that the projection still blocks.
+            let parts = self
+                .pcg
+                .borrow
+                .graph
+                .edges()
+                .filter(|other| {
+                    matches!(other.kind(), BorrowPcgEdgeKind::BorrowFlow(other)
+                        if other.kind().is_future_from_expansion()
+                            && other.short() == flow.short())
+                })
+                .count();
+            if parts != 1 {
+                return None;
+            }
+            BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
+                base: flow.short(),
+                expansion: vec![blocked],
+                guide: None,
+            })
+            .into()
+        } else {
+            return None;
+        };
+        Some((BorrowPcgEdge::new(kind, edge.conditions().clone()), blocked))
+    }
+
+    /// Whether `node` is the blocking end of an edge in the graph.
+    fn is_blocking(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
+        self.pcg.borrow.graph.edges().any(|edge| {
+            edge.blocked_by_nodes(self.ctxt)
+                .any(|blocking| blocking == PcgNode::LifetimeProjection(node))
+        })
     }
 
     /// Cuts the delegations that keep a loan of `place` alive.
