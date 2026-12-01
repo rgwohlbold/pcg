@@ -352,7 +352,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                 assigned = deeper;
             }
             let new_holder = holder.or((assigned != into).then_some(into));
-            let redirected = borrow.reassigned(assigned, new_holder);
+            let redirected = borrow.reassigned(assigned.into(), new_holder.map(Into::into));
             let old_projection = borrow
                 .assigned_lifetime_projection(ctxt)
                 .to_pcg_lifetime_projection();
