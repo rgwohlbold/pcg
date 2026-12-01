@@ -9,7 +9,7 @@ use crate::{
         borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
         edge::{
             abstraction::FunctionCallOrLoop,
-            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, private::FutureEdgeKind},
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
         },
@@ -151,6 +151,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         let mut removed_edges = Vec::new();
         // The nodes that hold what a removed call's wand gave back.
         let mut given_back = HashSet::default();
+        // What a removed future node owes the lenders it flowed into.
+        let mut owed = HashMap::default();
         loop {
             iteration += 1;
             let edges_to_remove = self.identify_leaf_edges_to_remove(for_place);
@@ -173,6 +175,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     let borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
                     let give_back = self.give_back_edge(&borrow_pcg_edge);
                     let pass_on = self.pass_on_edge(&borrow_pcg_edge, &mut given_back);
+                    let passed_past_future =
+                        self.pass_past_future_node(&borrow_pcg_edge, &mut owed);
                     self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
@@ -193,6 +197,22 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             BorrowPcgAction::remove_edge(
                                 pass_on,
                                 "Passed on what a call's wand gave back".to_owned(),
+                            )
+                            .into(),
+                        )?;
+                    }
+                    for pass_on in passed_past_future {
+                        self.record_and_apply_action(
+                            BorrowPcgAction::add_edge(
+                                pass_on.clone(),
+                                "Pass on what flowed into a removed future node",
+                            )
+                            .into(),
+                        )?;
+                        self.record_and_apply_action(
+                            BorrowPcgAction::remove_edge(
+                                pass_on,
+                                "Passed on what flowed into a removed future node".to_owned(),
                             )
                             .into(),
                         )?;
@@ -337,6 +357,80 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             }
             _ => None,
         }
+    }
+
+    /// For the removal of `edge`, the edges that pass on what flows into a
+    /// future node that is removed without becoming current to the lenders it
+    /// flowed into, e.g. `(*r)|'a -> x|'a` for `r = &mut x` once `r|'a FUTURE`
+    /// is removed. Removing an edge from a future node into a lender records
+    /// what the future node owes the lender, and the reference whose borrow
+    /// lent it, in `owed`; one from a future node into another future node
+    /// passes on what the latter owes. Removing an edge into a future node
+    /// that owes something passes it on to the edge's source if the source is
+    /// that reference or its referent, else records that the source owes it.
+    fn pass_past_future_node(
+        &self,
+        edge: &BorrowPcgEdge<'tcx>,
+        owed: &mut HashMap<
+            LocalLifetimeProjection<'tcx>,
+            Vec<(LocalLifetimeProjection<'tcx>, Place<'tcx>)>,
+        >,
+    ) -> Vec<BorrowPcgEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return Vec::new();
+        };
+        // An edge from a node to its own future node only says that the
+        // future node is that node again if nothing changes it.
+        if !matches!(flow.kind(), BorrowFlowEdgeKind::Future(_)) || flow.kind().is_future_to_self()
+        {
+            return Vec::new();
+        }
+        let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+            return Vec::new();
+        };
+        let source = flow.long().with_base(base);
+        let target = flow.short();
+        let mut pass_on = Vec::new();
+        if let Some(debts) = owed.get(&target).cloned()
+            && target.is_future()
+        {
+            for (lender, reference) in debts {
+                let place = source.base().place();
+                if place == reference || place.is_deref_of(reference) {
+                    pass_on.push(BorrowPcgEdge::new(
+                        BorrowFlowEdge::new(
+                            source.into(),
+                            lender,
+                            BorrowFlowEdgeKind::Future(FutureEdgeKind::FromBorrow),
+                        )
+                        .into(),
+                        edge.conditions().clone(),
+                    ));
+                } else if source.is_future() {
+                    owed.entry(source).or_default().push((lender, reference));
+                }
+            }
+        }
+        if source.is_future()
+            && !target.is_future()
+            && flow.kind().is_future_from_borrow()
+            && let Some(reference) =
+                self.pcg
+                    .borrow
+                    .graph
+                    .edges()
+                    .find_map(|other| match other.kind() {
+                        BorrowPcgEdgeKind::Borrow(borrow)
+                            if borrow.is_mut() && borrow.blocked_place() == target.base() =>
+                        {
+                            Some(borrow.assigned_ref().place())
+                        }
+                        _ => None,
+                    })
+        {
+            owed.entry(source).or_default().push((target, reference));
+        }
+        pass_on
     }
 
     /// Whether what `node` holds flows on into a call's post-state that
