@@ -490,7 +490,8 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
     /// Whether the graph still dereferences `place`, reaches it or a place
     /// it lies in by a dereference (whose removal packs `place` back into the
     /// reference, e.g. `(*arg).b` into `arg`), contains the borrow assigned
-    /// to it, or joins parts into its current lifetime projection by an
+    /// to it or a mutable borrow of it, whose removal gives the place its
+    /// value back, or joins parts into its current lifetime projection by an
     /// aggregate edge, whose removal gives the parts their loans back from
     /// the place's value.
     fn reference_in_use(&self, place: Place<'tcx>) -> bool {
@@ -508,7 +509,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                                 if deref_place.is_prefix_of(place)
                         )
                 }
-                BorrowPcgEdgeKind::Borrow(borrow) => borrow.assigned_ref == current,
+                BorrowPcgEdgeKind::Borrow(borrow) => {
+                    borrow.assigned_ref == current
+                        || (borrow.is_mut() && borrow.blocked_place == current)
+                }
                 BorrowPcgEdgeKind::Aggregate(aggregate) => {
                     aggregate.target().base() == current && aggregate.target().label().is_none()
                 }
