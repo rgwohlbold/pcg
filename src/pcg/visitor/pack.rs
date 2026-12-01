@@ -6,7 +6,7 @@ use crate::{
     borrow_pcg::{
         GeneralizedLifetime,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
-        borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
+        borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
             abstraction::FunctionCallOrLoop,
             borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
@@ -222,54 +222,24 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             _ => None,
         };
         let kind = match edge.kind() {
-            // A future edge out of a call's post-state: the call's wand needs
-            // the contents there.
-            BorrowPcgEdgeKind::BorrowFlow(flow)
-                if flow.kind().is_future_from_borrow()
-                    || flow.kind().is_future_from_expansion() =>
-            {
+            // A borrow's future edge out of a call's post-state: the call's
+            // wand needs the contents there.
+            BorrowPcgEdgeKind::BorrowFlow(flow) if flow.kind().is_future_from_borrow() => {
                 let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
                     return None;
                 };
                 let blocked = flow.long().with_base(base);
-                if blocked.is_future()
-                    || flow.short().is_future()
-                    || !self.is_wand_post_state(blocked)
-                {
+                if flow.short().is_future() || !self.is_wand_post_state(blocked) {
                     return None;
                 }
-                if flow.kind().is_future_from_borrow() {
-                    BorrowFlowEdge::new(
-                        flow.short().into(),
-                        blocked,
-                        BorrowFlowEdgeKind::BorrowOutlives {
-                            regions_equal: true,
-                        },
-                    )
-                    .into()
-                } else {
-                    // Only for the last part: the projection still blocks the others.
-                    let parts = self
-                        .pcg
-                        .borrow
-                        .graph
-                        .edges()
-                        .filter(|other| {
-                            matches!(other.kind(), BorrowPcgEdgeKind::BorrowFlow(other)
-                                if other.kind().is_future_from_expansion()
-                                    && other.short() == flow.short())
-                        })
-                        .count();
-                    if parts != 1 {
-                        return None;
-                    }
-                    BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
-                        base: flow.short(),
-                        expansion: vec![blocked],
-                        guide: None,
-                    })
-                    .into()
-                }
+                BorrowFlowEdge::new(
+                    flow.short().into(),
+                    blocked,
+                    BorrowFlowEdgeKind::BorrowOutlives {
+                        regions_equal: true,
+                    },
+                )
+                .into()
             }
             // A call with a wand: its inputs hold what the wand returns.
             BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_))) => {
