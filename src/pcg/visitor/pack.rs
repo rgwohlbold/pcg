@@ -176,11 +176,21 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         &borrow_pcg_edge,
                         &reason,
                     )?;
+                    // It only states the move: the nodes it connects stay
+                    // where they are, and it would join the edge it replaces
+                    // in a cycle where that edge is kept on another branch.
                     if let Some(pass_on) = pass_on {
                         self.record_and_apply_action(
                             BorrowPcgAction::add_edge(
-                                pass_on,
+                                pass_on.clone(),
                                 "Pass on what a call's wand gave back",
+                            )
+                            .into(),
+                        )?;
+                        self.record_and_apply_action(
+                            BorrowPcgAction::remove_edge(
+                                pass_on,
+                                "Passed on what a call's wand gave back".to_owned(),
                             )
                             .into(),
                         )?;
