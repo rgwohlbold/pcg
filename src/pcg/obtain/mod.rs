@@ -545,6 +545,14 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             let MaybeLabelledPlace::Current(reference) = borrow.assigned_ref() else {
                 return false;
             };
+            // A place holds only the references in its fields, not those
+            // behind a reference it is.
+            if !place.is_strict_prefix_of(reference)
+                || reference.projection[place.projection.len()..]
+                    .contains(&mir::ProjectionElem::Deref)
+            {
+                return false;
+            }
             let mut node = borrow.assigned_lifetime_projection(ctxt.bc_ctxt());
             if parts.contains(&node) {
                 return true;
