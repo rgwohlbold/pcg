@@ -34,6 +34,7 @@ export function actionLine(
       return `Restore capability ${capabilityLetter(action.data.capability)} to ${action.data.place}`;
     case "AddEdge":
     case "RemoveEdge":
+    case "ReplaceEdge":
     case "Restore":
       return typeof action.data === "string" ? action.data : JSON.stringify(action.data);
     case "LabelPlace":
