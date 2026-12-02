@@ -659,10 +659,7 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             .collect::<Vec<_>>();
         for (to_remove, to_insert) in to_replace {
             self.apply_action(
-                BorrowPcgAction::remove_edge(to_remove, "aggregate bookkeeping").into(),
-            )?;
-            self.apply_action(
-                BorrowPcgAction::add_edge(to_insert, "aggregate bookkeeping").into(),
+                BorrowPcgAction::replace_edge(to_remove, to_insert, "aggregate bookkeeping").into(),
             )?;
         }
         Ok(())
@@ -698,10 +695,8 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             .collect::<Vec<_>>();
         for (to_remove, to_insert) in to_replace {
             self.apply_action(
-                BorrowPcgAction::remove_edge(to_remove, "placeholder bookkeeping").into(),
-            )?;
-            self.apply_action(
-                BorrowPcgAction::add_edge(to_insert, "placeholder bookkeeping").into(),
+                BorrowPcgAction::replace_edge(to_remove, to_insert, "placeholder bookkeeping")
+                    .into(),
             )?;
         }
         Ok(())

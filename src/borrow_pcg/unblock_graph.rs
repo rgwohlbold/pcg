@@ -1,4 +1,5 @@
 //! Data structures and algorithms related to [`UnblockGraph`].
+use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::pcg::PcgNode;
@@ -44,8 +45,8 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
 /// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    /// Removes the edge.
-    RemoveEdge(Edge),
+    /// Removes the edge, with what that does with permissions.
+    RemoveEdge(Edge, PermissionSemantics),
     /// Adds the edge: the aggregate edge that puts a lifetime projection back
     /// together from the nodes of its expansion once the expansion is
     /// removed, as collapsing an owned place does.
@@ -53,14 +54,14 @@ pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
-    pub fn new(edge: Edge) -> Self {
-        Self::RemoveEdge(edge)
+    pub fn new(edge: Edge, semantics: PermissionSemantics) -> Self {
+        Self::RemoveEdge(edge, semantics)
     }
 
     /// The edge the action removes or adds.
     pub fn edge(&self) -> &Edge {
         match self {
-            Self::RemoveEdge(edge) | Self::AddEdge(edge, _) => edge,
+            Self::RemoveEdge(edge, _) | Self::AddEdge(edge, _) => edge,
         }
     }
 }
@@ -80,6 +81,7 @@ impl<'tcx> UnblockGraph<'tcx> {
         let mut edges = self.edges;
         let mut actions = vec![];
         let mut expanded_again = HashSet::default();
+        let mut given_back = HashSet::default();
 
         while !edges.is_empty() {
             let mut to_keep = edges.clone();
@@ -105,7 +107,24 @@ impl<'tcx> UnblockGraph<'tcx> {
                     continue;
                 }
                 Self::redirect_held(edge, &mut to_keep, &mut redirected, ctxt)?;
-                actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                // An earlier version gets its permissions back by the
+                // aggregate edge of `reassembly`.
+                let mut semantics =
+                    PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Ignore);
+                if let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() {
+                    // An operand that the removal of an aggregate edge just
+                    // gave its contents back has them, although its place
+                    // is labelled, e.g. a value moved into the result.
+                    if given_back.contains(&aggregate.target()) {
+                        semantics = PermissionSemantics::Return;
+                    }
+                    if semantics == PermissionSemantics::Return {
+                        given_back.extend(aggregate.sources().iter().filter_map(|source| {
+                            Some(source.with_base(source.base().as_local_place()?))
+                        }));
+                    }
+                }
+                actions.push(BorrowPcgUnblockAction::new(edge.clone(), semantics));
                 actions.extend(
                     Self::reassembly(edge)
                         .into_iter()

@@ -4,6 +4,7 @@ use crate::{
     DebugLines,
     action::{AppliedActions, BorrowPcgAction, OwnedPcgAction, PcgActions},
     borrow_pcg::{
+        action::PermissionSemantics,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
@@ -435,7 +436,11 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 for edge in slf.extra_lifetime_projection_views(target.borrow.graph(), ctxt) {
                     actions.push(
                         BorrowPcgAction::remove_edge(
-                            edge,
+                            edge.clone(),
+                            PermissionSemantics::of_removal(
+                                edge.kind(),
+                                PermissionSemantics::Return,
+                            ),
                             "bridge: a view the loop head does not have",
                         )
                         .into(),

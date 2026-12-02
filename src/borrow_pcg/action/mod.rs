@@ -7,6 +7,7 @@ use crate::{
     RestoreCapability, Weaken,
     action::BorrowPcgAction,
     borrow_pcg::{
+        borrow_pcg_expansion::BorrowPcgExpansion,
         edge::kind::{BorrowPcgEdgeKind, BorrowPcgEdgeType},
         edge_data::{LabelEdgePlaces, LabelNodePredicate, NodeReplacement},
         has_pcs_elem::PlaceLabeller,
@@ -75,10 +76,22 @@ impl<'tcx, EdgeKind, P> BorrowPcgAction<'tcx, EdgeKind, P> {
 
     pub(crate) fn remove_edge(
         edge: BorrowPcgEdge<'tcx, EdgeKind>,
+        semantics: PermissionSemantics,
         context: impl Into<DisplayOutput>,
     ) -> Self {
         BorrowPcgAction {
-            kind: BorrowPcgActionKind::RemoveEdge(edge),
+            kind: BorrowPcgActionKind::RemoveEdge { edge, semantics },
+            debug_info: Some(context.into()),
+        }
+    }
+
+    pub(crate) fn replace_edge(
+        old: BorrowPcgEdge<'tcx, EdgeKind>,
+        new: BorrowPcgEdge<'tcx, EdgeKind>,
+        context: impl Into<DisplayOutput>,
+    ) -> Self {
+        BorrowPcgAction {
+            kind: BorrowPcgActionKind::ReplaceEdge { old, new },
             debug_info: Some(context.into()),
         }
     }
@@ -383,10 +396,65 @@ pub enum BorrowPcgActionKind<
     /// symbolic-execution based Prusti purification already performs some
     /// filtering on edges based on validity conditions and might want to ignore
     /// removal actions for edges that it already ignored.
-    RemoveEdge(BorrowPcgEdge<'tcx, EdgeKind, VC>),
+    RemoveEdge {
+        edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+        semantics: PermissionSemantics,
+    },
     AddEdge {
         edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
     },
+    /// Replace `old` by `new`, which states the same relationship under other
+    /// names, e.g. a borrow whose reference was moved into another place. No
+    /// permissions move.
+    ReplaceEdge {
+        old: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+        new: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+    },
+}
+
+/// What the removal of an edge does with the permissions that its blocking
+/// nodes hold of its blocked nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PermissionSemantics {
+    /// They go back to the blocked nodes, e.g. the lender gets its value back
+    /// when a borrow expires.
+    Return,
+    /// They stay where they are: the edge only recorded something that no
+    /// longer matters, or that another action states.
+    Ignore,
+}
+
+impl PermissionSemantics {
+    /// The semantics of removing `edge` that follows from the node that would
+    /// get the permissions back: an aggregate's target or the base of an
+    /// expansion of a lifetime projection. A future node gets permissions
+    /// only once it becomes current, an aggregate's target with a version
+    /// label was expanded since (its parts hold them), and one whose place is
+    /// labelled passed them on with its value. The removal of an expansion of
+    /// an earlier version has `earlier_version`.
+    pub(crate) fn of_removal(
+        edge: &BorrowPcgEdgeKind<'_>,
+        earlier_version: PermissionSemantics,
+    ) -> PermissionSemantics {
+        match edge {
+            BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                let target = aggregate.target();
+                if target.label().is_some() || !target.base().is_current() {
+                    PermissionSemantics::Ignore
+                } else {
+                    PermissionSemantics::Return
+                }
+            }
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) => match expansion.base.label() {
+                None => PermissionSemantics::Return,
+                Some(LifetimeProjectionLabel::Future) => PermissionSemantics::Ignore,
+                Some(LifetimeProjectionLabel::Location(_)) => earlier_version,
+            },
+            _ => PermissionSemantics::Return,
+        }
+    }
 }
 
 impl<'tcx, P: PcgNodeComponent, VC> BorrowPcgActionKind<'tcx, BorrowPcgEdgeKind<'tcx, P>, P, VC> {
@@ -438,12 +506,27 @@ impl<'a, 'tcx: 'a, Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>, EdgeKind: DisplayWithCt
                 restore_capability.display_output(ctxt, mode)
             }
             BorrowPcgActionKind::LabelPlace(action) => action.display_output(ctxt, mode),
-            BorrowPcgActionKind::RemoveEdge(edge) => DisplayOutput::join(
-                vec!["Remove Edge".into(), edge.display_output(ctxt, mode)],
+            BorrowPcgActionKind::RemoveEdge { edge, semantics } => DisplayOutput::join(
+                vec![
+                    match semantics {
+                        PermissionSemantics::Return => "Remove Edge".into(),
+                        PermissionSemantics::Ignore => "Forget Edge".into(),
+                    },
+                    edge.display_output(ctxt, mode),
+                ],
                 &DisplayOutput::SPACE,
             ),
             BorrowPcgActionKind::AddEdge { edge } => DisplayOutput::join(
                 vec!["Add Edge".into(), edge.display_output(ctxt, mode)],
+                &DisplayOutput::SPACE,
+            ),
+            BorrowPcgActionKind::ReplaceEdge { old, new } => DisplayOutput::join(
+                vec![
+                    "Replace Edge".into(),
+                    old.display_output(ctxt, mode),
+                    "by".into(),
+                    new.display_output(ctxt, mode),
+                ],
                 &DisplayOutput::SPACE,
             ),
         }

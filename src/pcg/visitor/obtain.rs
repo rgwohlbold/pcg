@@ -1,5 +1,5 @@
 #[cfg(feature = "visualization")]
-use crate::visualization::stmt_graphs;
+use crate::borrow_pcg::action::PermissionSemantics;
 use crate::{
     HasSettings,
     action::{AppliedAction, BorrowPcgAction, OwnedPcgAction, PcgAction},
@@ -31,6 +31,7 @@ use crate::{
         CompilerCtxt, DataflowCtxt, DebugCtxt, HasBorrowCheckerCtxt, HasPlace, PackStrategy,
         data_structures::HashSet, display::DisplayWithCompilerCtxt, maybe_old::MaybeLabelledPlace,
     },
+    visualization::stmt_graphs,
 };
 use std::cmp::Ordering;
 
@@ -250,7 +251,12 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             let borrow_edge: BorrowPcgEdge<'tcx> =
                 BorrowPcgEdge::new(edge.value.into(), edge.conditions);
             self.apply_action(
-                BorrowPcgAction::remove_edge(borrow_edge, context.to_owned()).into(),
+                BorrowPcgAction::remove_edge(
+                    borrow_edge,
+                    PermissionSemantics::Return,
+                    context.to_owned(),
+                )
+                .into(),
             )?;
             self.unlabel_blocked_region_projections_if_applicable(&edge.value, context)?;
         }
@@ -291,8 +297,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
+        let semantics = PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
         self.record_and_apply_action(
-            BorrowPcgAction::remove_edge(edge.clone(), context.to_owned()).into(),
+            BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
         )?;
 
         // This is true iff the expansion is for a place (not a region projection), and changes
@@ -717,7 +724,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if let PcgAction::Borrow(borrow_action) = &action
             && matches!(
                 borrow_action.kind,
-                BorrowPcgActionKind::AddEdge { .. } | BorrowPcgActionKind::RemoveEdge(_)
+                BorrowPcgActionKind::AddEdge { .. }
+                    | BorrowPcgActionKind::RemoveEdge { .. }
+                    | BorrowPcgActionKind::ReplaceEdge { .. }
             )
             && !result.changed
         {

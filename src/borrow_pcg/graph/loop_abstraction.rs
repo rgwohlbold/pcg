@@ -686,8 +686,12 @@ impl<'tcx> ActionApplier<'tcx> for AbsExpander<'_, '_, 'tcx> {
                         self.ctxt,
                     );
                 }
-                BorrowPcgActionKind::RemoveEdge(borrow_pcg_edge) => {
-                    self.graph.remove(borrow_pcg_edge.kind());
+                BorrowPcgActionKind::RemoveEdge { edge, .. } => {
+                    self.graph.remove(edge.kind());
+                }
+                BorrowPcgActionKind::ReplaceEdge { old, new } => {
+                    self.graph.remove(old.kind());
+                    self.graph.insert(new, self.ctxt);
                 }
                 _ => unreachable!(),
             },
