@@ -1,5 +1,6 @@
 pub(crate) mod expand;
 
+use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::{
@@ -504,8 +505,12 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             .collect::<Vec<_>>();
         for edge in edges {
             self.apply_action(
-                BorrowPcgAction::remove_edge(edge, "collapse: the expansion records nothing")
-                    .into(),
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Return,
+                    "collapse: the expansion records nothing",
+                )
+                .into(),
             )?;
         }
         Ok(())
@@ -546,7 +551,12 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 rest = Some(base);
             }
             self.apply_action(
-                BorrowPcgAction::remove_edge(edge, "collapse of a partial expansion").into(),
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Return,
+                    "collapse of a partial expansion",
+                )
+                .into(),
             )?;
         }
         Ok(rest)

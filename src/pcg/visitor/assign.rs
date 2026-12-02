@@ -3,6 +3,7 @@ use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
         GeneralizedLifetime,
+        action::PermissionSemantics,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
         edge::{
             aggregate::AggregateEdge,
@@ -398,25 +399,23 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     _ => {}
                 }
             }
+            // The moved borrows pass on what these edges passed on.
             for (edge, rest) in replaced {
-                self.record_and_apply_action(
-                    BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value").into(),
-                )?;
-                if let Some(rest) = rest {
-                    self.record_and_apply_action(
-                        BorrowPcgAction::add_edge(rest, "redirect borrows of moved value").into(),
-                    )?;
-                }
+                let action = match rest {
+                    Some(rest) => {
+                        BorrowPcgAction::replace_edge(edge, rest, "redirect borrows of moved value")
+                    }
+                    None => BorrowPcgAction::remove_edge(
+                        edge,
+                        PermissionSemantics::Ignore,
+                        "redirect borrows of moved value",
+                    ),
+                };
+                self.record_and_apply_action(action.into())?;
             }
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(
+                BorrowPcgAction::replace_edge(
                     BorrowPcgEdge::new(borrow.into(), conditions.clone()),
-                    "redirect borrows of moved value",
-                )
-                .into(),
-            )?;
-            self.record_and_apply_action(
-                BorrowPcgAction::add_edge(
                     BorrowPcgEdge::new(redirected.into(), conditions),
                     "redirect borrows of moved value",
                 )

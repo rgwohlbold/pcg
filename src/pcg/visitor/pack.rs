@@ -5,6 +5,7 @@ use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
         GeneralizedLifetime,
+        action::PermissionSemantics,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -179,18 +180,14 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     if let Some(redirected) =
                         self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
                     {
-                        for action in [
-                            BorrowPcgAction::remove_edge(
+                        self.record_and_apply_action(
+                            BorrowPcgAction::replace_edge(
                                 borrow_pcg_edge.clone(),
-                                "redirect an edge through an expired reborrow to its lender",
-                            ),
-                            BorrowPcgAction::add_edge(
                                 redirected.clone(),
                                 "redirect an edge through an expired reborrow to its lender",
-                            ),
-                        ] {
-                            self.record_and_apply_action(action.into())?;
-                        }
+                            )
+                            .into(),
+                        )?;
                         borrow_pcg_edge = redirected;
                     }
                     let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
@@ -199,7 +196,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         &borrow_pcg_edge,
                         &reason,
                     )?;
-                    // Added only to state the move, and removed again so that
+                    // Added only to state the move, and forgotten again so that
                     // it cannot form a cycle with an edge kept on another branch.
                     if let Some(returning) = returning {
                         self.record_and_apply_action(
@@ -212,6 +209,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         self.record_and_apply_action(
                             BorrowPcgAction::remove_edge(
                                 returning,
+                                PermissionSemantics::Ignore,
                                 "Returned the contents of a removed edge's blocking node"
                                     .to_owned(),
                             )
@@ -531,14 +529,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             let holder = (!rest.is_empty()).then_some(operand);
             let redirected = borrow.reassigned(reference, holder);
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(
+                BorrowPcgAction::replace_edge(
                     BorrowPcgEdge::new(borrow.into(), conditions.clone()),
-                    "redirect the borrows held by an aggregate's target",
-                )
-                .into(),
-            )?;
-            self.record_and_apply_action(
-                BorrowPcgAction::add_edge(
                     BorrowPcgEdge::new(redirected.into(), conditions),
                     "redirect the borrows held by an aggregate's target",
                 )
@@ -582,7 +574,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         );
         for edge in delegations {
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(edge, context.clone()).into(),
+                BorrowPcgAction::remove_edge(edge, PermissionSemantics::Return, context.clone())
+                    .into(),
             )?;
         }
         self.pack_old_and_dead_borrow_leaves(None)

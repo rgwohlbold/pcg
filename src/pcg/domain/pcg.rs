@@ -4,6 +4,7 @@ use crate::{
     DebugLines,
     action::{AppliedActions, BorrowPcgAction, OwnedPcgAction, PcgActions},
     borrow_pcg::{
+        action::PermissionSemantics,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
@@ -436,6 +437,7 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                     actions.push(
                         BorrowPcgAction::remove_edge(
                             edge,
+                            PermissionSemantics::Return,
                             "bridge: a view the loop head does not have",
                         )
                         .into(),
