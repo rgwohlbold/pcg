@@ -12,11 +12,12 @@ use crate::{
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
             aggregate::AggregateEdge,
+            borrow::BorrowEdge,
             kind::{BorrowPcgEdgeKind, BorrowPcgEdgeType},
         },
         edge_data::LabelNodePredicate,
         has_pcs_elem::{LabelNodeContext, SetLabel, SourceOrTarget},
-        region_projection::LocalLifetimeProjection,
+        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
         state::BorrowStateMutRef,
     },
     error::PcgError,
@@ -32,7 +33,7 @@ use crate::{
     utils::{
         CompilerCtxt, DataflowCtxt, DebugCtxt, DebugImgcat, HasBorrowCheckerCtxt, HasCompilerCtxt,
         LocalMutationIsAllowed, Place, SnapshotLocation, data_structures::HashSet,
-        display::DisplayWithCompilerCtxt,
+        display::DisplayWithCompilerCtxt, maybe_old::MaybeLabelledPlace,
     },
 };
 
@@ -331,6 +332,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     // their nodes are labelled first, as for an aggregate.
                     let future: LocalLifetimeProjection<'tcx> = rp.with_placeholder_label(ctxt);
                     if self.borrows_state().graph.contains(future, ctxt.bc_ctxt()) {
+                        self.hold_borrows_of_parts(place, rp, &rp_expansion, ctxt)?;
                         for node in &rp_expansion {
                             if let Some(place) = node.base.as_current_place() {
                                 let labeller = SetLabel(self.prev_snapshot_location());
@@ -506,6 +508,95 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             self.apply_action(
                 BorrowPcgAction::remove_edge(edge, "collapse: the expansion records nothing")
                     .into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Before the collapse of `place` ends its parts' places and makes the
+    /// future node of `rp` current: moves the mutable borrows whose reference
+    /// is in `place`'s value to `rp`, held by `place`, as for an aggregate.
+    /// These are the borrows held by a node of `parts`, the parts' nodes of
+    /// `rp`'s lifetime, and those held by an earlier version from which the
+    /// expansions lead to the reference through an earlier version of `rp`
+    /// and then a node of `parts`, an unchanged part.
+    fn hold_borrows_of_parts<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
+        &mut self,
+        place: Place<'tcx>,
+        rp: LocalLifetimeProjection<'tcx>,
+        parts: &[LocalLifetimeProjection<'tcx>],
+        ctxt: Ctxt,
+    ) -> Result<(), PcgError> {
+        let graph = &self.borrows_state().graph;
+        // The part of the expansion of `node` toward `reference`.
+        let part_toward = |node: LocalLifetimeProjection<'tcx>, reference: Place<'tcx>| {
+            graph.edges().find_map(|edge| match edge.kind {
+                BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) if expansion.base == node => expansion
+                    .expansion
+                    .iter()
+                    .find(|part| part.base.place().is_prefix_of(reference))
+                    .copied(),
+                _ => None,
+            })
+        };
+        let in_value = |borrow: &BorrowEdge<'tcx>| {
+            let MaybeLabelledPlace::Current(reference) = borrow.assigned_ref() else {
+                return false;
+            };
+            let mut node = borrow.assigned_lifetime_projection(ctxt.bc_ctxt());
+            if parts.contains(&node) {
+                return true;
+            }
+            loop {
+                let MaybeLabelledPlace::Current(base) = node.base else {
+                    return false;
+                };
+                if !base.is_prefix_of(place)
+                    || !matches!(node.label(), Some(LifetimeProjectionLabel::Location(_)))
+                {
+                    return false;
+                }
+                let Some(part) = part_toward(node, reference) else {
+                    return false;
+                };
+                if base == place {
+                    return node.region_idx == rp.region_idx && parts.contains(&part);
+                }
+                node = part;
+            }
+        };
+        let borrows = graph
+            .edges()
+            .filter_map(|edge| match edge.kind {
+                BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() && in_value(borrow) => {
+                    Some((borrow.clone(), edge.conditions.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (borrow, conditions) in borrows {
+            // The reference with the types of `place`'s parts, whose regions
+            // its lifetime projections are of.
+            let mut reference = place;
+            for elem in &borrow.assigned_ref().place().projection[place.projection.len()..] {
+                reference = reference.project_deeper(*elem, ctxt.bc_ctxt())?;
+            }
+            let held = borrow.reassigned(reference.into(), Some(place.into()));
+            self.apply_action(
+                BorrowPcgAction::remove_edge(
+                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
+                    "collapse: the place holds the borrows of its parts",
+                )
+                .into(),
+            )?;
+            self.apply_action(
+                BorrowPcgAction::add_edge(
+                    BorrowPcgEdge::new(held.into(), conditions),
+                    "collapse: the place holds the borrows of its parts",
+                )
+                .into(),
             )?;
         }
         Ok(())
