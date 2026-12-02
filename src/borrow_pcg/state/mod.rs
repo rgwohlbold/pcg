@@ -327,7 +327,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     capabilities,
                     ctxt,
                 ),
-            BorrowPcgActionKind::RemoveEdge(edge) => {
+            BorrowPcgActionKind::RemoveEdge { edge, .. } => {
                 let removed = self.remove(&edge.value, capabilities, ctxt);
                 // A client replays this action against its own copy of the
                 // graph, so the edge must be in the graph exactly as named.
@@ -341,6 +341,11 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
             }
             BorrowPcgActionKind::AddEdge { edge } => {
                 ApplyActionResult::from_changed(self.graph_mut().insert(edge, ctxt))
+            }
+            BorrowPcgActionKind::ReplaceEdge { old, new } => {
+                let removed = self.remove(&old.value, capabilities, ctxt);
+                let inserted = self.graph_mut().insert(new, ctxt);
+                ApplyActionResult::from_changed(removed || inserted)
             }
             BorrowPcgActionKind::LabelLifetimeProjection(action) => {
                 let predicate = map_label_predicate(action.predicate());

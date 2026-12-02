@@ -16,8 +16,8 @@ struct Wrap<'a, T> {
 // region `'b` to `w|'b`, not to `w|'a`: the borrow of `**x` then ends when `w`
 // dies, and `**x` can be borrowed again.
 fn moved_into_struct<'b>(x: &mut &mut &'b u32) {
-    // PCG: bb0[3] post_main: Add Edge w↓'?13 -> **x↓'?11 FUTURE
-    // ~PCG: bb0[3] post_main: Add Edge w↓'?12 -> **x↓'?11 FUTURE
+    // PCG: bb0[3] post_main: w↓'?13 -> **x↓'?11 FUTURE
+    // ~PCG: bb0[3] post_main: w↓'?12 -> **x↓'?11 FUTURE
     // PCG: bb0[7] pre_operands: Restore **x to E
     let w = Wrap { inner: *x };
     let _ = w;
