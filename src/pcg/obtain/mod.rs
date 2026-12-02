@@ -550,13 +550,11 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             {
                 rest = Some(base);
             }
+            let semantics =
+                PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
             self.apply_action(
-                BorrowPcgAction::remove_edge(
-                    edge,
-                    PermissionSemantics::Return,
-                    "collapse of a partial expansion",
-                )
-                .into(),
+                BorrowPcgAction::remove_edge(edge, semantics, "collapse of a partial expansion")
+                    .into(),
             )?;
         }
         Ok(rest)

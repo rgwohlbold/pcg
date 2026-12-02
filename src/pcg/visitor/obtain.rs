@@ -297,13 +297,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
+        let semantics = PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
         self.record_and_apply_action(
-            BorrowPcgAction::remove_edge(
-                edge.clone(),
-                PermissionSemantics::Return,
-                context.to_owned(),
-            )
-            .into(),
+            BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
         )?;
 
         // This is true iff the expansion is for a place (not a region projection), and changes

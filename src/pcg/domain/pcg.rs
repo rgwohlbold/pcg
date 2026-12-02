@@ -436,8 +436,11 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 for edge in slf.extra_lifetime_projection_views(target.borrow.graph(), ctxt) {
                     actions.push(
                         BorrowPcgAction::remove_edge(
-                            edge,
-                            PermissionSemantics::Return,
+                            edge.clone(),
+                            PermissionSemantics::of_removal(
+                                edge.kind(),
+                                PermissionSemantics::Return,
+                            ),
                             "bridge: a view the loop head does not have",
                         )
                         .into(),

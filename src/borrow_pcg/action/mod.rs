@@ -7,6 +7,7 @@ use crate::{
     RestoreCapability, Weaken,
     action::BorrowPcgAction,
     borrow_pcg::{
+        borrow_pcg_expansion::BorrowPcgExpansion,
         edge::kind::{BorrowPcgEdgeKind, BorrowPcgEdgeType},
         edge_data::{LabelEdgePlaces, LabelNodePredicate, NodeReplacement},
         has_pcs_elem::PlaceLabeller,
@@ -421,6 +422,39 @@ pub enum PermissionSemantics {
     /// They stay where they are: the edge only recorded something that no
     /// longer matters, or that another action states.
     Ignore,
+}
+
+impl PermissionSemantics {
+    /// The semantics of removing `edge` that follows from the node that would
+    /// get the permissions back: an aggregate's target or the base of an
+    /// expansion of a lifetime projection. A future node gets permissions
+    /// only once it becomes current, an aggregate's target with a version
+    /// label was expanded since (its parts hold them), and one whose place is
+    /// labelled passed them on with its value. The removal of an expansion of
+    /// an earlier version has `earlier_version`.
+    pub(crate) fn of_removal(
+        edge: &BorrowPcgEdgeKind<'_>,
+        earlier_version: PermissionSemantics,
+    ) -> PermissionSemantics {
+        match edge {
+            BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                let target = aggregate.target();
+                if target.label().is_some() || !target.base().is_current() {
+                    PermissionSemantics::Ignore
+                } else {
+                    PermissionSemantics::Return
+                }
+            }
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) => match expansion.base.label() {
+                None => PermissionSemantics::Return,
+                Some(LifetimeProjectionLabel::Future) => PermissionSemantics::Ignore,
+                Some(LifetimeProjectionLabel::Location(_)) => earlier_version,
+            },
+            _ => PermissionSemantics::Return,
+        }
+    }
 }
 
 impl<'tcx, P: PcgNodeComponent, VC> BorrowPcgActionKind<'tcx, BorrowPcgEdgeKind<'tcx, P>, P, VC> {
