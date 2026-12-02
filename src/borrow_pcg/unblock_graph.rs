@@ -2,6 +2,8 @@
 use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
+use crate::pcg::PcgNode;
+
 use crate::{
     borrow_pcg::{
         borrow_pcg_expansion::internal::BorrowPcgExpansionData,
@@ -86,6 +88,9 @@ impl<'tcx> UnblockGraph<'tcx> {
             let should_kill_edge = |edge: &UnblockEdge<'tcx>| {
                 edge.blocked_by_nodes(ctxt)
                     .all(|node| edges.iter().all(|e| !e.blocks_node(node.into(), ctxt)))
+                    && !edges
+                        .iter()
+                        .any(|place_expansion| Self::put_back_first(place_expansion, edge))
             };
             for edge in &edges {
                 if should_kill_edge(edge) {
@@ -117,6 +122,31 @@ impl<'tcx> UnblockGraph<'tcx> {
             edges = to_keep;
         }
         Ok(actions)
+    }
+
+    /// Whether `place_expansion`, an expansion of a place, must be removed
+    /// before `edge`, an expansion of a lifetime projection of the same place:
+    /// putting the projection back together reads the place's own predicates,
+    /// e.g. a `&mut`'s for the lifetimes in its referent, which putting the
+    /// place back together gives back.
+    fn put_back_first(place_expansion: &UnblockEdge<'tcx>, edge: &UnblockEdge<'tcx>) -> bool {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind() else {
+            return false;
+        };
+        let PcgNode::LifetimeProjection(projection) = expansion.base() else {
+            return false;
+        };
+        let place = match place_expansion.kind() {
+            BorrowPcgEdgeKind::Deref(deref) => deref.blocked_place(),
+            BorrowPcgEdgeKind::BorrowPcgExpansion(place_expansion) => {
+                match place_expansion.base() {
+                    PcgNode::Place(place) => place,
+                    PcgNode::LifetimeProjection(_) => return false,
+                }
+            }
+            _ => return false,
+        };
+        projection.base().place() == place.place()
     }
 
     /// For the removal of an expansion of an earlier version of a lifetime
