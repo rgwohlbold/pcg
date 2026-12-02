@@ -196,6 +196,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                         )?;
                     }
+                    self.reassign_borrows_through_expired_reborrow(&borrow_pcg_edge)?;
                     removed_edges.push(borrow_pcg_edge);
                 }
             }
@@ -349,6 +350,84 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     /// the reference is a part of. Removing the edge gives the operands back
     /// what they put into the target, the reference with it, so it is the
     /// operand that gives back what the borrow gave out when it expires.
+    /// Once the borrow `r = &mut x` of `edge` expires, `*r` is `x` again: a
+    /// borrow whose reference is reached through `*r`, e.g. that of
+    /// `*r = &mut y`, is assigned through `x`, which now holds what `*r` held.
+    fn reassign_borrows_through_expired_reborrow(
+        &mut self,
+        edge: &BorrowPcgEdge<'tcx>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        let BorrowPcgEdgeKind::Borrow(expired) = edge.kind() else {
+            return Ok(());
+        };
+        let MaybeLabelledPlace::Current(lender) = expired.blocked_place() else {
+            return Ok(());
+        };
+        if !expired.is_mut() || expired.holder().is_some() {
+            return Ok(());
+        }
+        let reference = expired.assigned_ref().place();
+        // The projection after `*r` of a place reached through `*r`.
+        let through = |place: Place<'tcx>| {
+            let len = reference.projection.len();
+            (place.local == reference.local
+                && place.projection.len() > len
+                && place.projection[..len] == reference.projection[..]
+                && place.projection[len] == mir::ProjectionElem::Deref)
+                .then(|| place.projection[len + 1..].to_vec())
+        };
+        let rebase = |rest: Vec<mir::PlaceElem<'tcx>>| -> Result<Place<'tcx>, PcgError> {
+            let mut place = lender;
+            for elem in rest {
+                place = place.project_deeper(elem, ctxt)?;
+            }
+            Ok(place)
+        };
+        let borrows = self
+            .pcg
+            .borrows_graph()
+            .edges()
+            .filter_map(|other| match other.kind {
+                BorrowPcgEdgeKind::Borrow(borrow)
+                    if borrow.is_mut() && through(borrow.assigned_ref().place()).is_some() =>
+                {
+                    Some((borrow.clone(), other.conditions.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (borrow, conditions) in borrows {
+            let Some(rest) = through(borrow.assigned_ref().place()) else {
+                continue;
+            };
+            let assigned = rebase(rest)?;
+            let holder = match borrow.holder() {
+                Some(holder) => match through(holder.place()) {
+                    Some(rest) => Some(MaybeLabelledPlace::Current(rebase(rest)?)),
+                    None => Some(holder),
+                },
+                None => None,
+            };
+            let reassigned = borrow.reassigned(MaybeLabelledPlace::Current(assigned), holder);
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
+                    "assign the borrows through an expired reborrow through its lender",
+                )
+                .into(),
+            )?;
+            self.record_and_apply_action(
+                BorrowPcgAction::add_edge(
+                    BorrowPcgEdge::new(reassigned.into(), conditions),
+                    "assign the borrows through an expired reborrow through its lender",
+                )
+                .into(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn redirect_borrows_held_by_aggregate_target(
         &mut self,
         edge: &BorrowPcgEdge<'tcx>,
