@@ -84,6 +84,7 @@ impl<'tcx> UnblockGraph<'tcx> {
         let mut edges = self.edges;
         let mut actions = vec![];
         let mut expanded_again = HashSet::default();
+        let mut given_back = HashSet::default();
 
         while !edges.is_empty() {
             let mut to_keep = edges.clone();
@@ -95,53 +96,79 @@ impl<'tcx> UnblockGraph<'tcx> {
                         .iter()
                         .any(|place_expansion| Self::put_back_first(place_expansion, edge))
             };
-            for edge in &edges {
-                if should_kill_edge(edge) {
-                    match edge.kind() {
+            // An aggregate edge first, so that the borrows its target holds
+            // are redirected before they are removed (see `redirect_held`).
+            let mut leaves = edges
+                .iter()
+                .filter(|edge| should_kill_edge(edge))
+                .cloned()
+                .collect::<Vec<_>>();
+            leaves.sort_by_key(|edge| !matches!(edge.kind(), BorrowPcgEdgeKind::Aggregate(_)));
+            let mut redirected = HashSet::default();
+            for edge in &leaves {
+                if redirected.contains(edge) {
+                    continue;
+                }
+                Self::redirect_held(edge, &mut to_keep, &mut redirected, ctxt)?;
+                let mut fold_on_remove = false;
+                let mut unfold_on_remove = false;
+                match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(expansion),
+                    ) => {
+                        if expansion.base.label().is_none() {
+                            fold_on_remove = true;
+                        }
+                    }
+                    BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                        let target = aggregate.target();
+                        // An operand that the removal of an aggregate edge just
+                        // gave its contents back has them, although its place
+                        // is labelled, e.g. a value moved into the result.
+                        if (target.label().is_none() && target.base().is_current())
+                            || given_back.contains(&target)
+                        {
+                            unfold_on_remove = true;
+                            given_back.extend(aggregate.sources().iter().filter_map(|source| {
+                                Some(source.with_base(source.base().as_local_place()?))
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+                if fold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(edge.clone()));
+                } else if unfold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
+                        edge.clone(),
+                    ));
+                }
+                actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                for added in Self::reassembly(edge)
+                    .into_iter()
+                    .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
+                    .chain(Self::lender_again(edge))
+                    .chain(Self::borrower_again(edge))
+                    .chain(
+                        Self::earlier_version(edge, &all_edges)
+                            .into_iter()
+                            .flatten(),
+                    )
+                {
+                    actions.push(BorrowPcgUnblockAction::AddEdge(added.clone(), PhantomData));
+                    match added.kind() {
                         BorrowPcgEdgeKind::BorrowPcgExpansion(
                             BorrowPcgExpansion::LifetimeProjection(exp),
-                        ) if exp.base.label().is_none() => {
-                            actions
-                                .push(BorrowPcgUnblockAction::FoldLifetimeProjection(edge.clone()));
+                        ) if !exp.base.is_future() => {
+                            actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(added));
                         }
-                        BorrowPcgEdgeKind::Aggregate(aggregate)
-                            if aggregate.target().label().is_none()
-                                && aggregate.target().base().is_current() =>
-                        {
-                            actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
-                                edge.clone(),
-                            ));
+                        BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                            actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(added));
                         }
                         _ => {}
                     }
-                    actions.push(BorrowPcgUnblockAction::new(edge.clone()));
-                    for added in Self::reassembly(edge)
-                        .into_iter()
-                        .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
-                        .chain(Self::lender_again(edge))
-                        .chain(Self::borrower_again(edge))
-                        .chain(
-                            Self::earlier_version(edge, &all_edges)
-                                .into_iter()
-                                .flatten(),
-                        )
-                    {
-                        actions.push(BorrowPcgUnblockAction::AddEdge(added.clone(), PhantomData));
-                        match added.kind() {
-                            BorrowPcgEdgeKind::BorrowPcgExpansion(
-                                BorrowPcgExpansion::LifetimeProjection(exp),
-                            ) if !exp.base.is_future() => {
-                                actions
-                                    .push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(added));
-                            }
-                            BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
-                                actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(added));
-                            }
-                            _ => {}
-                        }
-                    }
-                    to_keep.remove(edge);
                 }
+                to_keep.remove(edge);
             }
             if to_keep.len() >= edges.len() {
                 return Err(PcgInternalError::new(format!(
@@ -176,6 +203,44 @@ impl<'tcx> UnblockGraph<'tcx> {
             _ => return false,
         };
         projection.base().place() == place.place()
+    }
+
+    /// When `edge` is an aggregate edge, moves the borrows its target holds to
+    /// the operands they came from, as the body's cleanup does.
+    fn redirect_held<'a>(
+        edge: &UnblockEdge<'tcx>,
+        to_keep: &mut HashSet<UnblockEdge<'tcx>>,
+        redirected: &mut HashSet<UnblockEdge<'tcx>>,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgInternalError>
+    where
+        'tcx: 'a,
+    {
+        let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() else {
+            return Ok(());
+        };
+        let held = to_keep
+            .iter()
+            .filter_map(|held| {
+                let BorrowPcgEdgeKind::Borrow(borrow) = held.kind() else {
+                    return None;
+                };
+                match aggregate.redirected_held_borrow(borrow, ctxt) {
+                    Ok(Some(borrow)) => Some(Ok((
+                        held.clone(),
+                        BorrowPcgEdge::new(borrow.into(), held.conditions().clone()),
+                    ))),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(PcgInternalError::new(format!("{err:?}")))),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (held, borrow) in held {
+            to_keep.remove(&held);
+            to_keep.insert(borrow);
+            redirected.insert(held);
+        }
+        Ok(())
     }
 
     /// For the removal of an expansion of an earlier version of a lifetime
