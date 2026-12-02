@@ -350,9 +350,11 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     /// the reference is a part of. Removing the edge gives the operands back
     /// what they put into the target, the reference with it, so it is the
     /// operand that gives back what the borrow gave out when it expires.
-    /// Once the borrow `r = &mut x` of `edge` expires, `*r` is `x` again: a
-    /// borrow whose reference is reached through `*r`, e.g. that of
-    /// `*r = &mut y`, is assigned through `x`, which now holds what `*r` held.
+    /// Once the borrow `r = &mut x` of `edge` expires, `*r` is `x` again, and
+    /// `x` holds what `*r` held: a borrow whose reference is reached through
+    /// `*r`, e.g. that of `*r = &mut y`, is assigned through `x`, and a flow
+    /// edge with a node reached through `*r` is redirected to `x`'s node, e.g.
+    /// what a call stored into `*r`.
     fn reassign_borrows_through_expired_reborrow(
         &mut self,
         edge: &BorrowPcgEdge<'tcx>,
@@ -421,6 +423,68 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 BorrowPcgAction::add_edge(
                     BorrowPcgEdge::new(reassigned.into(), conditions),
                     "assign the borrows through an expired reborrow through its lender",
+                )
+                .into(),
+            )?;
+        }
+        // The flow edges with a node reached through `*r`, except those
+        // between `r` and its referent, which say how `r` is made of it.
+        let under_reference = |place: Place<'tcx>| {
+            place.local == reference.local && place.projection.starts_with(reference.projection)
+        };
+        let flows = self
+            .pcg
+            .borrows_graph()
+            .edges()
+            .filter_map(|other| {
+                let BorrowPcgEdgeKind::BorrowFlow(flow) = other.kind else {
+                    return None;
+                };
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(long)) = flow.long().base() else {
+                    return None;
+                };
+                // Only the current version of a node reached through `*r`
+                // moved to `x`: earlier ones stay what they were.
+                let long_node = flow.long().with_base(long);
+                let redirected = |end: LocalLifetimeProjection<'tcx>, other_end: Place<'tcx>| {
+                    end.label().is_none()
+                        && through(end.base().place()).is_some()
+                        && !under_reference(other_end)
+                };
+                (redirected(long_node, flow.short().base().place())
+                    || redirected(flow.short(), long.place()))
+                .then(|| (*flow, other.conditions.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (flow, conditions) in flows {
+            let PlaceOrConst::Place(MaybeRemotePlace::Local(long_base)) = flow.long().base() else {
+                continue;
+            };
+            let long = flow.long().with_base(long_base);
+            let lender_node = |node: LocalLifetimeProjection<'tcx>| -> Result<_, PcgError> {
+                Ok(match through(node.base().place()) {
+                    Some(rest) if node.label().is_none() => {
+                        node.with_base(MaybeLabelledPlace::Current(rebase(rest)?))
+                    }
+                    _ => node,
+                })
+            };
+            let redirected = BorrowFlowEdge::new(
+                lender_node(long)?.into(),
+                lender_node(flow.short())?,
+                flow.kind(),
+            );
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    BorrowPcgEdge::new(flow.into(), conditions.clone()),
+                    "redirect the edges through an expired reborrow to its lender",
+                )
+                .into(),
+            )?;
+            self.record_and_apply_action(
+                BorrowPcgAction::add_edge(
+                    BorrowPcgEdge::new(redirected.into(), conditions),
+                    "redirect the edges through an expired reborrow to its lender",
                 )
                 .into(),
             )?;
