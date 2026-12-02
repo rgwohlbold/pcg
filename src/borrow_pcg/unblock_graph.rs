@@ -1,7 +1,6 @@
 //! Data structures and algorithms related to [`UnblockGraph`].
+use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
-
-use derive_more::From;
 
 use crate::{
     borrow_pcg::borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
@@ -26,34 +25,40 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
 }
 
 /// An action that removes an edge from the Borrow PCG
-#[derive(Clone, Debug, Eq, PartialEq, From)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
     pub(super) edge: Edge,
+    semantics: PermissionSemantics,
     _marker: PhantomData<&'tcx ()>,
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
-    pub fn new(edge: Edge) -> Self {
+    pub fn new(edge: Edge, semantics: PermissionSemantics) -> Self {
         Self {
             edge,
+            semantics,
             _marker: PhantomData,
         }
     }
     pub fn edge(&self) -> &Edge {
         &self.edge
     }
+    /// What the removal of the edge does with permissions.
+    pub fn semantics(&self) -> PermissionSemantics {
+        self.semantics
+    }
 }
 
-impl<'tcx, Edge: std::fmt::Debug + Clone + Eq + std::hash::Hash> UnblockGraph<'tcx, Edge> {
+impl<'tcx> UnblockGraph<'tcx> {
     /// Returns an ordered list of actions to unblock the edges in the graph.
     /// This is essentially a topological sort of the edges.
     pub fn actions<'a, Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         self,
         ctxt: Ctxt,
-    ) -> Result<Vec<BorrowPcgUnblockAction<'tcx, Edge>>, PcgInternalError>
+    ) -> Result<Vec<BorrowPcgUnblockAction<'tcx>>, PcgInternalError>
     where
         'tcx: 'a,
-        Edge: EdgeData<'tcx, Ctxt>,
+        UnblockEdge<'tcx>: EdgeData<'tcx, Ctxt>,
     {
         let mut edges = self.edges;
         let mut actions = vec![];
@@ -61,13 +66,15 @@ impl<'tcx, Edge: std::fmt::Debug + Clone + Eq + std::hash::Hash> UnblockGraph<'t
         while !edges.is_empty() {
             let mut to_keep = edges.clone();
 
-            let should_kill_edge = |edge: &Edge| {
+            let should_kill_edge = |edge: &UnblockEdge<'tcx>| {
                 edge.blocked_by_nodes(ctxt)
                     .all(|node| edges.iter().all(|e| !e.blocks_node(node.into(), ctxt)))
             };
             for edge in &edges {
                 if should_kill_edge(edge) {
-                    actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                    let semantics =
+                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+                    actions.push(BorrowPcgUnblockAction::new(edge.clone(), semantics));
                     to_keep.remove(edge);
                 }
             }
