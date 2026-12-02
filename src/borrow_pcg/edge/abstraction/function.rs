@@ -455,7 +455,6 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
         call_result_ty: ty::Ty<'tcx>,
         normalized_sig: &ty::FnSig<'tcx>,
     ) -> HashMap<GeneralizedLifetime<'tcx>, GeneralizedLifetime<'tcx>> {
-        use crate::borrow_pcg::visitor::extract_generalized_lifetimes;
         let mut map = HashMap::default();
         let pairs = call_tys
             .iter()
@@ -463,20 +462,18 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
             .zip(normalized_sig.inputs().iter().copied())
             .chain(std::iter::once((call_result_ty, normalized_sig.output())));
         for (call_ty, sig_ty) in pairs {
-            let call_regions = extract_generalized_lifetimes(call_ty, None);
-            let sig_regions = extract_generalized_lifetimes(sig_ty, None);
-            for (call_r, sig_r) in call_regions.iter().zip(sig_regions.iter()) {
-                map.insert(*call_r, *sig_r);
-            }
-            // The lists above leave out repeated lifetimes, so they do not line
-            // up where the signature repeats one the call site does not, e.g.
-            // `&'a mut S<'a>` at `&'1 mut S<'2>`. Where both types have the
-            // same shape, the regions at each position correspond.
+            // The signature is instantiated with the call's generic arguments,
+            // so both types have the same shape and the lifetimes at each
+            // position correspond, also where the signature repeats one, e.g.
+            // `&'a mut S<'a>` at `&'1 mut S<'2>`.
             let call_regions = generalized_lifetime_occurrences(call_ty);
             let sig_regions = generalized_lifetime_occurrences(sig_ty);
-            if call_regions.len() == sig_regions.len() {
-                map.extend(call_regions.into_iter().zip(sig_regions));
-            }
+            assert_eq!(
+                call_regions.len(),
+                sig_regions.len(),
+                "the lifetimes of the call-site type {call_ty:?} and the signature's {sig_ty:?} do not line up"
+            );
+            map.extend(call_regions.into_iter().zip(sig_regions));
         }
         map
     }
