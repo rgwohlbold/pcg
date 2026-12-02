@@ -46,7 +46,7 @@ use crate::{
     },
 };
 
-use crate::coupling::HyperEdge;
+use crate::{coupling::HyperEdge, pcg_validity_assert};
 
 #[derive(Clone)]
 pub struct DefinedFnSigShapeDataSource<'tcx> {
@@ -468,9 +468,8 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
             // `&'a mut S<'a>` at `&'1 mut S<'2>`.
             let call_regions = generalized_lifetime_occurrences(call_ty);
             let sig_regions = generalized_lifetime_occurrences(sig_ty);
-            assert_eq!(
-                call_regions.len(),
-                sig_regions.len(),
+            pcg_validity_assert!(
+                call_regions.len() == sig_regions.len(),
                 "the lifetimes of the call-site type {call_ty:?} and the signature's {sig_ty:?} do not line up"
             );
             map.extend(call_regions.into_iter().zip(sig_regions));
