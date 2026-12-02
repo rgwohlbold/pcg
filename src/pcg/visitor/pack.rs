@@ -4,6 +4,7 @@ use super::PcgError;
 use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
+        action::PermissionSemantics,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -161,7 +162,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         );
         for edge in delegations {
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(edge, context.clone()).into(),
+                BorrowPcgAction::remove_edge(edge, PermissionSemantics::Return, context.clone())
+                    .into(),
             )?;
         }
         self.pack_old_and_dead_borrow_leaves(None)
@@ -312,7 +314,12 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     fn merge_settled_snapshots(&mut self) -> Result<(), PcgError> {
         for (edge, snapshot) in self.settled_snapshots() {
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(edge, "Snapshot is settled").into(),
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Ignore,
+                    "Snapshot is settled",
+                )
+                .into(),
             )?;
             self.record_and_apply_action(
                 BorrowPcgAction::remove_lifetime_projection_label(snapshot, "Snapshot is settled")

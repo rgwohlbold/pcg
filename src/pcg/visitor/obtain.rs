@@ -5,7 +5,7 @@ use crate::{
     action::{AppliedAction, BorrowPcgAction, OwnedPcgAction, PcgAction},
     borrow_pcg::{
         self,
-        action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason},
+        action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason, PermissionSemantics},
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
         edge::{
@@ -282,7 +282,12 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             let borrow_edge: BorrowPcgEdge<'tcx> =
                 BorrowPcgEdge::new(edge.value.into(), edge.conditions);
             self.apply_action(
-                BorrowPcgAction::remove_edge(borrow_edge, context.to_owned()).into(),
+                BorrowPcgAction::remove_edge(
+                    borrow_edge,
+                    PermissionSemantics::Return,
+                    context.to_owned(),
+                )
+                .into(),
             )?;
         }
         for deref in to_unlabel {
@@ -326,7 +331,12 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             );
         }
         self.record_and_apply_action(
-            BorrowPcgAction::remove_edge(edge.clone(), context.to_owned()).into(),
+            BorrowPcgAction::remove_edge(
+                edge.clone(),
+                PermissionSemantics::Return,
+                context.to_owned(),
+            )
+            .into(),
         )?;
 
         // This is true iff the expansion is for a place (not a region projection), and changes
