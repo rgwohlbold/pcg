@@ -516,10 +516,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
     /// Before the collapse of `place` ends its parts' places and makes the
     /// future node of `rp` current: moves the mutable borrows whose reference
     /// is in `place`'s value to `rp`, held by `place`, as for an aggregate.
-    /// These are the borrows held by a node of `parts`, the parts' nodes of
-    /// `rp`'s lifetime, and those held by an earlier version from which the
-    /// expansions lead to the reference through an earlier version of `rp`
-    /// and then a node of `parts`, an unchanged part.
+    /// These are the borrows held by a place whose node is in `parts`, the
+    /// parts' nodes of `rp`'s lifetime, and those held by an earlier version
+    /// from which the expansions lead to the reference through an earlier
+    /// version of `rp` and then a node of `parts`, an unchanged part. A
+    /// borrow assigned to a part itself, e.g. by `p.f = &mut x`, stays.
+    /// Holding it would have a later move of `place` take it along, and with
+    /// it the edge by which the moved value passes on what else it holds.
     fn hold_borrows_of_parts<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
         place: Place<'tcx>,
@@ -555,7 +558,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             }
             let mut node = borrow.assigned_lifetime_projection(ctxt.bc_ctxt());
             if parts.contains(&node) {
-                return true;
+                return borrow.holder().is_some();
             }
             loop {
                 let MaybeLabelledPlace::Current(base) = node.base else {
