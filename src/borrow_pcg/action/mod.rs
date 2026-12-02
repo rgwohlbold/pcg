@@ -426,15 +426,24 @@ pub enum PermissionSemantics {
 
 impl PermissionSemantics {
     /// The semantics of removing `edge` that follows from the node that would
-    /// get the permissions back: an aggregate's target or the base of an
-    /// expansion of a lifetime projection. A future node gets permissions
+    /// get the permissions back: an aggregate's target, the base of an
+    /// expansion of a lifetime projection, or a part of a projection that a
+    /// `FromExpansion` edge joins into it. A future node gets permissions
     /// only once it becomes current, an aggregate's target with a version
     /// label was expanded since (its parts hold them), and one whose place is
-    /// labelled passed them on with its value. The removal of an expansion of
-    /// an earlier version has `earlier_version`.
+    /// labelled passed them on with its value.
+    ///
+    /// The removals that undo the versions of an expanded projection, those
+    /// of an earlier version's expansion and of the `FromExpansion` edges
+    /// into a current node, have `chain`: the body's cleanup removes them
+    /// from the latest version backwards, so that each version gets its
+    /// contents back in turn; an unblock graph states this by the edges it
+    /// adds instead. A node joined from its parts that is labelled, or whose
+    /// place is, may have passed its contents on, e.g. to a collapsed place
+    /// or with a moved value.
     pub(crate) fn of_removal(
         edge: &BorrowPcgEdgeKind<'_>,
-        earlier_version: PermissionSemantics,
+        chain: PermissionSemantics,
     ) -> PermissionSemantics {
         match edge {
             BorrowPcgEdgeKind::Aggregate(aggregate) => {
@@ -450,8 +459,16 @@ impl PermissionSemantics {
             )) => match expansion.base.label() {
                 None => PermissionSemantics::Return,
                 Some(LifetimeProjectionLabel::Future) => PermissionSemantics::Ignore,
-                Some(LifetimeProjectionLabel::Location(_)) => earlier_version,
+                Some(LifetimeProjectionLabel::Location(_)) => chain,
             },
+            BorrowPcgEdgeKind::BorrowFlow(flow) if flow.kind().is_future_from_expansion() => {
+                let joined = flow.short();
+                if joined.label().is_none() && joined.base().is_current() {
+                    chain
+                } else {
+                    PermissionSemantics::Ignore
+                }
+            }
             _ => PermissionSemantics::Return,
         }
     }
