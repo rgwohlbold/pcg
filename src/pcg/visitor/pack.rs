@@ -149,6 +149,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             ctxt,
         )?;
         let mut removed_edges = Vec::new();
+        // The reborrows this cleanup removed (see
+        // `redirected_through_expired_reborrow`).
+        let mut expired = Vec::new();
         // The nodes that hold what a removed call's wand returned.
         let mut returned_by_wand = HashSet::default();
         loop {
@@ -170,7 +173,26 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
-                    let borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
+                    let mut borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
+                    // An edge through the referent of a reborrow this cleanup
+                    // removed is redirected to the lender before its removal.
+                    if let Some(redirected) =
+                        self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
+                    {
+                        for action in [
+                            BorrowPcgAction::remove_edge(
+                                borrow_pcg_edge.clone(),
+                                "redirect an edge through an expired reborrow to its lender",
+                            ),
+                            BorrowPcgAction::add_edge(
+                                redirected.clone(),
+                                "redirect an edge through an expired reborrow to its lender",
+                            ),
+                        ] {
+                            self.record_and_apply_action(action.into())?;
+                        }
+                        borrow_pcg_edge = redirected;
+                    }
                     let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
                     self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
@@ -196,7 +218,12 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                         )?;
                     }
-                    self.reassign_borrows_through_expired_reborrow(&borrow_pcg_edge)?;
+                    if let BorrowPcgEdgeKind::Borrow(borrow) = borrow_pcg_edge.kind()
+                        && borrow.is_mut()
+                        && borrow.holder().is_none()
+                    {
+                        expired.push(borrow.clone());
+                    }
                     removed_edges.push(borrow_pcg_edge);
                 }
             }
@@ -350,146 +377,102 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     /// the reference is a part of. Removing the edge gives the operands back
     /// what they put into the target, the reference with it, so it is the
     /// operand that gives back what the borrow gave out when it expires.
-    /// Once the borrow `r = &mut x` of `edge` expires, `*r` is `x` again, and
-    /// `x` holds what `*r` held: a borrow whose reference is reached through
-    /// `*r`, e.g. that of `*r = &mut y`, is assigned through `x`, and a flow
-    /// edge with a node reached through `*r` is redirected to `x`'s node, e.g.
-    /// what a call stored into `*r`.
-    fn reassign_borrows_through_expired_reborrow(
-        &mut self,
+    /// `edge` with the current version of a node reached through `*r`
+    /// replaced by `x`'s, for a borrow `r = &mut x` of `expired` that this
+    /// cleanup removed: `*r` is `x` again, and `x` holds what `*r` held. A
+    /// borrow whose reference is reached through `*r`, e.g. that of
+    /// `*r = &mut y`, is assigned through `x`; a flow edge, e.g. from a call's
+    /// post-state into `*r`, leads into `x`'s node. Edges between `r` and its
+    /// referent, which say how `r` is made of it, are kept. `None` if `edge`
+    /// has no such node.
+    fn redirected_through_expired_reborrow(
+        &self,
         edge: &BorrowPcgEdge<'tcx>,
-    ) -> Result<(), PcgError> {
+        expired: &[crate::borrow_pcg::edge::borrow::BorrowEdge<'tcx>],
+    ) -> Result<Option<BorrowPcgEdge<'tcx>>, PcgError> {
         let ctxt = self.ctxt;
-        let BorrowPcgEdgeKind::Borrow(expired) = edge.kind() else {
-            return Ok(());
-        };
-        let MaybeLabelledPlace::Current(lender) = expired.blocked_place() else {
-            return Ok(());
-        };
-        if !expired.is_mut() || expired.holder().is_some() {
-            return Ok(());
-        }
-        let reference = expired.assigned_ref().place();
-        // The projection after `*r` of a place reached through `*r`.
-        let through = |place: Place<'tcx>| {
-            let len = reference.projection.len();
-            (place.local == reference.local
-                && place.projection.len() > len
-                && place.projection[..len] == reference.projection[..]
-                && place.projection[len] == mir::ProjectionElem::Deref)
-                .then(|| place.projection[len + 1..].to_vec())
-        };
-        let rebase = |rest: Vec<mir::PlaceElem<'tcx>>| -> Result<Place<'tcx>, PcgError> {
-            let mut place = lender;
-            for elem in rest {
-                place = place.project_deeper(elem, ctxt)?;
-            }
-            Ok(place)
-        };
-        let borrows = self
-            .pcg
-            .borrows_graph()
-            .edges()
-            .filter_map(|other| match other.kind {
-                BorrowPcgEdgeKind::Borrow(borrow)
-                    if borrow.is_mut() && through(borrow.assigned_ref().place()).is_some() =>
-                {
-                    Some((borrow.clone(), other.conditions.clone()))
+        for expired in expired {
+            let MaybeLabelledPlace::Current(lender) = expired.blocked_place() else {
+                continue;
+            };
+            let reference = expired.assigned_ref().place();
+            // The projection after `*r` of a place reached through `*r`.
+            let through = |place: Place<'tcx>| {
+                let len = reference.projection.len();
+                (place.local == reference.local
+                    && place.projection.len() > len
+                    && place.projection[..len] == reference.projection[..]
+                    && place.projection[len] == mir::ProjectionElem::Deref)
+                    .then(|| place.projection[len + 1..].to_vec())
+            };
+            let under_reference = |place: Place<'tcx>| {
+                place.local == reference.local && place.projection.starts_with(reference.projection)
+            };
+            let rebase = |rest: Vec<mir::PlaceElem<'tcx>>| -> Result<Place<'tcx>, PcgError> {
+                let mut place = lender;
+                for elem in rest {
+                    place = place.project_deeper(elem, ctxt)?;
                 }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for (borrow, conditions) in borrows {
-            let Some(rest) = through(borrow.assigned_ref().place()) else {
-                continue;
+                Ok(place)
             };
-            let assigned = rebase(rest)?;
-            let holder = match borrow.holder() {
-                Some(holder) => match through(holder.place()) {
-                    Some(rest) => Some(MaybeLabelledPlace::Current(rebase(rest)?)),
-                    None => Some(holder),
-                },
-                None => None,
-            };
-            let reassigned = borrow.reassigned(MaybeLabelledPlace::Current(assigned), holder);
-            self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(
-                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
-                    "assign the borrows through an expired reborrow through its lender",
-                )
-                .into(),
-            )?;
-            self.record_and_apply_action(
-                BorrowPcgAction::add_edge(
-                    BorrowPcgEdge::new(reassigned.into(), conditions),
-                    "assign the borrows through an expired reborrow through its lender",
-                )
-                .into(),
-            )?;
-        }
-        // The flow edges with a node reached through `*r`, except those
-        // between `r` and its referent, which say how `r` is made of it.
-        let under_reference = |place: Place<'tcx>| {
-            place.local == reference.local && place.projection.starts_with(reference.projection)
-        };
-        let flows = self
-            .pcg
-            .borrows_graph()
-            .edges()
-            .filter_map(|other| {
-                let BorrowPcgEdgeKind::BorrowFlow(flow) = other.kind else {
-                    return None;
-                };
-                let PlaceOrConst::Place(MaybeRemotePlace::Local(long)) = flow.long().base() else {
-                    return None;
-                };
-                // Only the current version of a node reached through `*r`
-                // moved to `x`: earlier ones stay what they were.
-                let long_node = flow.long().with_base(long);
-                let redirected = |end: LocalLifetimeProjection<'tcx>, other_end: Place<'tcx>| {
-                    end.label().is_none()
-                        && through(end.base().place()).is_some()
-                        && !under_reference(other_end)
-                };
-                (redirected(long_node, flow.short().base().place())
-                    || redirected(flow.short(), long.place()))
-                .then(|| (*flow, other.conditions.clone()))
-            })
-            .collect::<Vec<_>>();
-        for (flow, conditions) in flows {
-            let PlaceOrConst::Place(MaybeRemotePlace::Local(long_base)) = flow.long().base() else {
-                continue;
-            };
-            let long = flow.long().with_base(long_base);
-            let lender_node = |node: LocalLifetimeProjection<'tcx>| -> Result<_, PcgError> {
-                Ok(match through(node.base().place()) {
-                    Some(rest) if node.label().is_none() => {
-                        node.with_base(MaybeLabelledPlace::Current(rebase(rest)?))
+            match edge.kind() {
+                BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() => {
+                    let Some(rest) = through(borrow.assigned_ref().place()) else {
+                        continue;
+                    };
+                    let assigned = MaybeLabelledPlace::Current(rebase(rest)?);
+                    let holder = match borrow.holder() {
+                        Some(holder) => match through(holder.place()) {
+                            Some(rest) => Some(MaybeLabelledPlace::Current(rebase(rest)?)),
+                            None => Some(holder),
+                        },
+                        None => None,
+                    };
+                    return Ok(Some(BorrowPcgEdge::new(
+                        borrow.reassigned(assigned, holder).into(),
+                        edge.conditions().clone(),
+                    )));
+                }
+                BorrowPcgEdgeKind::BorrowFlow(flow) => {
+                    let PlaceOrConst::Place(MaybeRemotePlace::Local(long)) = flow.long().base()
+                    else {
+                        continue;
+                    };
+                    let long = flow.long().with_base(long);
+                    let short = flow.short();
+                    // Only the current version moved to `x`.
+                    let moved =
+                        |end: LocalLifetimeProjection<'tcx>,
+                         other_end: LocalLifetimeProjection<'tcx>| {
+                            end.label().is_none()
+                                && through(end.base().place()).is_some()
+                                && !under_reference(other_end.base().place())
+                        };
+                    if !(moved(long, short) || moved(short, long)) {
+                        continue;
                     }
-                    _ => node,
-                })
-            };
-            let redirected = BorrowFlowEdge::new(
-                lender_node(long)?.into(),
-                lender_node(flow.short())?,
-                flow.kind(),
-            );
-            self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(
-                    BorrowPcgEdge::new(flow.into(), conditions.clone()),
-                    "redirect the edges through an expired reborrow to its lender",
-                )
-                .into(),
-            )?;
-            self.record_and_apply_action(
-                BorrowPcgAction::add_edge(
-                    BorrowPcgEdge::new(redirected.into(), conditions),
-                    "redirect the edges through an expired reborrow to its lender",
-                )
-                .into(),
-            )?;
+                    let lender_node = |node: LocalLifetimeProjection<'tcx>| -> Result<_, PcgError> {
+                        Ok(match through(node.base().place()) {
+                            Some(rest) if node.label().is_none() => {
+                                node.with_base(MaybeLabelledPlace::Current(rebase(rest)?))
+                            }
+                            _ => node,
+                        })
+                    };
+                    return Ok(Some(BorrowPcgEdge::new(
+                        BorrowFlowEdge::new(
+                            lender_node(long)?.into(),
+                            lender_node(short)?,
+                            flow.kind(),
+                        )
+                        .into(),
+                        edge.conditions().clone(),
+                    )));
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn redirect_borrows_held_by_aggregate_target(
