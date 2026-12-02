@@ -212,6 +212,8 @@ struct GeneralizedLifetimeExtractor<'a, 'tcx> {
     /// lifetimes. The lifetimes found are then the first ones of the full
     /// list.
     limit: usize,
+    /// Whether a region is listed again where it occurs again.
+    repeat_regions: bool,
 }
 
 impl<'tcx> GeneralizedLifetimeExtractor<'_, 'tcx> {
@@ -270,8 +272,14 @@ impl<'tcx> TypeVisitor<ty::TyCtxt<'tcx>> for GeneralizedLifetimeExtractor<'_, 't
         }
     }
     fn visit_region(&mut self, rr: ty::Region<'tcx>) {
-        if !self.is_full() {
-            self.push_if_absent(GeneralizedLifetime::Region(rr.into()));
+        if self.is_full() {
+            return;
+        }
+        let lifetime = GeneralizedLifetime::Region(rr.into());
+        if self.repeat_regions {
+            self.lifetimes.push(lifetime);
+        } else {
+            self.push_if_absent(lifetime);
         }
     }
 }
@@ -289,9 +297,27 @@ pub(crate) fn extract_generalized_lifetimes<'tcx>(
         lifetimes: vec![],
         trait_bound_regions,
         limit: usize::MAX,
+        repeat_regions: false,
     };
     ty.visit_with(&mut visitor);
     visitor.lifetimes.into_iter().collect()
+}
+
+/// Like [`extract_generalized_lifetimes`], but lists a region again wherever
+/// it occurs again, e.g. `['a, 'a]` for `&'a mut S<'a>`. In a type whose
+/// regions are all distinct (e.g. a local's type in a body), the lifetimes are
+/// at the same positions as in [`extract_generalized_lifetimes`], so this
+/// gives the lifetime of the signature at each of them.
+#[must_use]
+pub fn generalized_lifetime_occurrences(ty: ty::Ty<'_>) -> Vec<GeneralizedLifetime<'_>> {
+    let mut visitor = GeneralizedLifetimeExtractor {
+        lifetimes: vec![],
+        trait_bound_regions: None,
+        limit: usize::MAX,
+        repeat_regions: true,
+    };
+    ty.visit_with(&mut visitor);
+    visitor.lifetimes
 }
 
 /// Whether `ty` has more than `idx` generalized lifetimes, i.e. whether `idx`
@@ -301,6 +327,7 @@ pub(crate) fn has_generalized_lifetime_at(ty: ty::Ty<'_>, idx: usize) -> bool {
         lifetimes: vec![],
         trait_bound_regions: None,
         limit: idx.saturating_add(1),
+        repeat_regions: false,
     };
     ty.visit_with(&mut visitor);
     visitor.lifetimes.len() > idx
