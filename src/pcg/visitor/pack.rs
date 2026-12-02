@@ -21,7 +21,7 @@ use crate::{
     coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
-        CapabilityKind, MaybeHasLocation, PcgNode, PcgRefLike,
+        CapabilityKind, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
     rustc_interface::middle::{mir, ty},
@@ -479,57 +479,24 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         &mut self,
         edge: &BorrowPcgEdge<'tcx>,
     ) -> Result<(), PcgError> {
-        let ctxt = self.ctxt;
         let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() else {
             return Ok(());
         };
-        let target = aggregate.target();
-        let (None, MaybeLabelledPlace::Current(target_place)) = (target.label(), target.base())
-        else {
-            return Ok(());
-        };
-        let operands = aggregate
-            .sources_with_operand_indices()
-            .filter_map(|(source, index)| Some((index?, source.base().as_local_place()?)))
-            .collect::<Vec<_>>();
         let borrows = self
             .pcg
             .borrows_graph()
             .edges()
             .filter_map(|edge| match edge.kind {
-                BorrowPcgEdgeKind::Borrow(borrow)
-                    if borrow.is_mut()
-                        && borrow.holder() == Some(MaybeLabelledPlace::Current(target_place)) =>
-                {
+                BorrowPcgEdgeKind::Borrow(borrow) => {
                     Some((borrow.clone(), edge.conditions.clone()))
                 }
                 _ => None,
             })
             .collect::<Vec<_>>();
         for (borrow, conditions) in borrows {
-            let MaybeLabelledPlace::Current(assigned) = borrow.assigned_ref() else {
+            let Some(redirected) = aggregate.redirected_held_borrow(&borrow, self.ctxt)? else {
                 continue;
             };
-            // The part of the target's place that the reference is in: a
-            // field, of the variant for an enum, which is an operand.
-            let mut rest = &assigned.projection[target_place.projection.len()..];
-            if let Some(mir::ProjectionElem::Downcast(..)) = rest.first() {
-                rest = &rest[1..];
-            }
-            let Some((mir::ProjectionElem::Field(field, _), rest)) = rest.split_first() else {
-                continue;
-            };
-            let Some(&(_, operand)) = operands.iter().find(|(index, _)| *index == field.index())
-            else {
-                continue;
-            };
-            let mut reference = operand.place();
-            for elem in rest {
-                reference = reference.project_deeper(*elem, ctxt)?;
-            }
-            let reference = MaybeLabelledPlace::new(reference, operand.location());
-            let holder = (!rest.is_empty()).then_some(operand);
-            let redirected = borrow.reassigned(reference, holder);
             self.record_and_apply_action(
                 BorrowPcgAction::remove_edge(
                     BorrowPcgEdge::new(borrow.into(), conditions.clone()),

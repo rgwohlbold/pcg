@@ -86,24 +86,35 @@ impl<'tcx> UnblockGraph<'tcx> {
                 edge.blocked_by_nodes(ctxt)
                     .all(|node| edges.iter().all(|e| !e.blocks_node(node.into(), ctxt)))
             };
-            for edge in &edges {
-                if should_kill_edge(edge) {
-                    actions.push(BorrowPcgUnblockAction::new(edge.clone()));
-                    actions.extend(
-                        Self::reassembly(edge)
-                            .into_iter()
-                            .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
-                            .chain(Self::lender_again(edge))
-                            .chain(Self::borrower_again(edge))
-                            .chain(
-                                Self::earlier_version(edge, &all_edges)
-                                    .into_iter()
-                                    .flatten(),
-                            )
-                            .map(|edge| BorrowPcgUnblockAction::AddEdge(edge, PhantomData)),
-                    );
-                    to_keep.remove(edge);
+            // An aggregate edge first, so that the borrows its target holds
+            // are redirected before they are removed (see `redirect_held`).
+            let mut leaves = edges
+                .iter()
+                .filter(|edge| should_kill_edge(edge))
+                .cloned()
+                .collect::<Vec<_>>();
+            leaves.sort_by_key(|edge| !matches!(edge.kind(), BorrowPcgEdgeKind::Aggregate(_)));
+            let mut redirected = HashSet::default();
+            for edge in &leaves {
+                if redirected.contains(edge) {
+                    continue;
                 }
+                Self::redirect_held(edge, &mut to_keep, &mut redirected, ctxt)?;
+                actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                actions.extend(
+                    Self::reassembly(edge)
+                        .into_iter()
+                        .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
+                        .chain(Self::lender_again(edge))
+                        .chain(Self::borrower_again(edge))
+                        .chain(
+                            Self::earlier_version(edge, &all_edges)
+                                .into_iter()
+                                .flatten(),
+                        )
+                        .map(|edge| BorrowPcgUnblockAction::AddEdge(edge, PhantomData)),
+                );
+                to_keep.remove(edge);
             }
             if to_keep.len() >= edges.len() {
                 return Err(PcgInternalError::new(format!(
@@ -113,6 +124,44 @@ impl<'tcx> UnblockGraph<'tcx> {
             edges = to_keep;
         }
         Ok(actions)
+    }
+
+    /// When `edge` is an aggregate edge, moves the borrows its target holds to
+    /// the operands they came from, as the body's cleanup does.
+    fn redirect_held<'a>(
+        edge: &UnblockEdge<'tcx>,
+        to_keep: &mut HashSet<UnblockEdge<'tcx>>,
+        redirected: &mut HashSet<UnblockEdge<'tcx>>,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgInternalError>
+    where
+        'tcx: 'a,
+    {
+        let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() else {
+            return Ok(());
+        };
+        let held = to_keep
+            .iter()
+            .filter_map(|held| {
+                let BorrowPcgEdgeKind::Borrow(borrow) = held.kind() else {
+                    return None;
+                };
+                match aggregate.redirected_held_borrow(borrow, ctxt) {
+                    Ok(Some(borrow)) => Some(Ok((
+                        held.clone(),
+                        BorrowPcgEdge::new(borrow.into(), held.conditions().clone()),
+                    ))),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(PcgInternalError::new(format!("{err:?}")))),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (held, borrow) in held {
+            to_keep.remove(&held);
+            to_keep.insert(borrow);
+            redirected.insert(held);
+        }
+        Ok(())
     }
 
     /// For the removal of an expansion of an earlier version of a lifetime

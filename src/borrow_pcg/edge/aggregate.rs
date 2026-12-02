@@ -3,7 +3,7 @@ use crate::{
     HasSettings,
     borrow_pcg::{
         borrow_pcg_edge::{BlockedNode, LocalNode},
-        edge::kind::BorrowPcgEdgeType,
+        edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeType},
         edge_data::{
             EdgeData, LabelEdgeLifetimeProjections, LabelEdgePlaces, LabelNodePredicate,
             NodeReplacement, conditionally_label_places,
@@ -17,12 +17,14 @@ use crate::{
             LocalLifetimeProjection, PcgLifetimeProjectionBase,
         },
     },
-    pcg::{PcgNode, PcgNodeLike},
-    rustc_interface::VariantIdx,
+    error::PcgError,
+    pcg::{MaybeHasLocation, PcgNode, PcgNodeLike},
+    rustc_interface::{VariantIdx, middle::mir},
     utils::{
-        DebugCtxt, HasBorrowCheckerCtxt, PcgPlace, Place,
+        DebugCtxt, HasBorrowCheckerCtxt, HasCompilerCtxt, PcgPlace, Place,
         data_structures::HashSet,
         display::{DisplayOutput, DisplayWithCtxt, OutputMode},
+        maybe_old::MaybeLabelledPlace,
         validity::HasValidityCheck,
     },
 };
@@ -99,6 +101,57 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
     /// The lifetime projection of the value.
     pub fn target(&self) -> LocalLifetimeProjection<'tcx, P> {
         self.target
+    }
+}
+
+impl<'tcx> AggregateEdge<'tcx> {
+    /// For a mutable borrow held by the current target's place, the same
+    /// borrow held by the operand its reference is a part of. Removing the
+    /// edge gives the operands back what they put into the target, the
+    /// reference with it. `None` if the borrow is held elsewhere.
+    pub fn redirected_held_borrow<'a>(
+        &self,
+        borrow: &BorrowEdge<'tcx>,
+        ctxt: impl HasCompilerCtxt<'a, 'tcx>,
+    ) -> Result<Option<BorrowEdge<'tcx>>, PcgError>
+    where
+        'tcx: 'a,
+    {
+        let (None, MaybeLabelledPlace::Current(target_place)) =
+            (self.target.label(), self.target.base())
+        else {
+            return Ok(None);
+        };
+        let MaybeLabelledPlace::Current(assigned) = borrow.assigned_ref() else {
+            return Ok(None);
+        };
+        if !borrow.is_mut() || borrow.holder() != Some(MaybeLabelledPlace::Current(target_place)) {
+            return Ok(None);
+        }
+        // The part of the target's place that the reference is in: a field,
+        // of the variant for an enum, which is an operand.
+        let mut rest = &assigned.projection[target_place.projection.len()..];
+        if let Some(mir::ProjectionElem::Downcast(..)) = rest.first() {
+            rest = &rest[1..];
+        }
+        let Some((mir::ProjectionElem::Field(field, _), rest)) = rest.split_first() else {
+            return Ok(None);
+        };
+        let Some(operand) = self
+            .sources_with_operand_indices()
+            .find_map(|(source, index)| {
+                (index? == field.index()).then_some(source.base().as_local_place()?)
+            })
+        else {
+            return Ok(None);
+        };
+        let mut reference = operand.place();
+        for elem in rest {
+            reference = reference.project_deeper(*elem, ctxt)?;
+        }
+        let reference = MaybeLabelledPlace::new(reference, operand.location());
+        let holder = (!rest.is_empty()).then_some(operand);
+        Ok(Some(borrow.reassigned(reference, holder)))
     }
 }
 
