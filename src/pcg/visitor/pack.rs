@@ -4,6 +4,7 @@ use super::PcgError;
 use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
+        action::PermissionSemantics,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
@@ -210,7 +211,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         );
         for edge in delegations {
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(edge, context.clone()).into(),
+                BorrowPcgAction::remove_edge(edge, PermissionSemantics::Return, context.clone())
+                    .into(),
             )?;
         }
         self.pack_old_and_dead_borrow_leaves(None)
