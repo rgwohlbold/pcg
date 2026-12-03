@@ -457,48 +457,52 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                 expansion.place_expansion_for_region(base_rp.region(ctxt.ctxt()), ctxt)
             {
                 tracing::debug!("Expand {}", base_rp.display_string(ctxt.bc_ctxt()));
-                let mut expansion = BorrowPcgExpansion::new_lifetime_projection_expansion(
-                    base_rp,
-                    &place_expansion,
-                    ctxt,
-                )?;
                 let expansion_label = self.label_for_rp(base_rp, changed, obtain_type, ctxt);
-                if let Some(label) = expansion_label.label() {
-                    expansion.label_lifetime_projections(
-                        &LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
-                        Some(label.into()),
-                        ctxt.bc_ctxt(),
-                    );
-                }
-                self.apply_action(
-                    BorrowPcgAction::add_edge(
-                        BorrowPcgEdge::new(
-                            BorrowPcgEdgeKind::BorrowPcgExpansion(expansion.clone()),
-                            self.path_conditions(),
-                        ),
-                        "expand_region_projections_one_level",
-                    )
-                    .into(),
-                )?;
-                if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) =
-                    expansion_label
-                {
-                    let expansion_rps = expansion
-                        .expansion()
-                        .iter()
-                        .map(|node| {
-                            node.to_pcg_node(ctxt.bc_ctxt())
-                                .expect_lifetime_projection()
-                        })
-                        .collect::<Vec<_>>();
-                    self.snapshot_expanded_lifetime_projection(
-                        base_rp,
-                        label,
-                        &expansion_rps,
-                        ctxt,
-                    )?;
-                }
+                self.expand_lifetime_projection(base_rp, &place_expansion, expansion_label, ctxt)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Expands `base_rp` into the lifetime projections of `place_expansion`;
+    /// with a new label, `base_rp` becomes a snapshot at it, which the parts
+    /// give back to through its future node (see `connect_snapshot_to_parts`).
+    fn expand_lifetime_projection(
+        &mut self,
+        base_rp: LifetimeProjection<'tcx, Place<'tcx>>,
+        place_expansion: &PlaceExpansion<'tcx>,
+        expansion_label: LabelForLifetimeProjection,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx> + HasSettings<'a>,
+    ) -> Result<(), PcgError> {
+        let mut expansion =
+            BorrowPcgExpansion::new_lifetime_projection_expansion(base_rp, place_expansion, ctxt)?;
+        if let Some(label) = expansion_label.label() {
+            expansion.label_lifetime_projections(
+                &LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
+                Some(label.into()),
+                ctxt.bc_ctxt(),
+            );
+        }
+        self.apply_action(
+            BorrowPcgAction::add_edge(
+                BorrowPcgEdge::new(
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion.clone()),
+                    self.path_conditions(),
+                ),
+                "expand_region_projections_one_level",
+            )
+            .into(),
+        )?;
+        if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) = expansion_label {
+            let expansion_rps = expansion
+                .expansion()
+                .iter()
+                .map(|node| {
+                    node.to_pcg_node(ctxt.bc_ctxt())
+                        .expect_lifetime_projection()
+                })
+                .collect::<Vec<_>>();
+            self.snapshot_expanded_lifetime_projection(base_rp, label, &expansion_rps, ctxt)?;
         }
         Ok(())
     }
@@ -521,6 +525,20 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             )
             .into(),
         )?;
+        self.connect_snapshot_to_parts(base_rp, label, expansion_rps, ctxt)
+    }
+
+    /// Connects the snapshot of `base_rp` at `label` to the parts
+    /// `expansion_rps` through placeholder edges: the future node of the base
+    /// is what the parts give back when the expansion ends, for owned places
+    /// as for borrowed ones, whether the parts are collapsed or die.
+    fn connect_snapshot_to_parts(
+        &mut self,
+        base_rp: LifetimeProjection<'tcx, Place<'tcx>>,
+        label: SnapshotLocation,
+        expansion_rps: &[LifetimeProjection<'tcx>],
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgError> {
         let old_rp_base = base_rp.with_label(Some(label.into()), ctxt);
         self.add_and_update_placeholder_edges(
             old_rp_base.into(),
