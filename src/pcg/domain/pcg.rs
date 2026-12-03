@@ -542,71 +542,79 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
         ctxt: impl DataflowCtxt<'a, 'tcx>,
     ) -> Result<Vec<(LifetimeProjection<'tcx, Place<'tcx>>, PlaceExpansion<'tcx>)>, PcgError> {
         let own = self.borrow.graph();
-        let mut missing: Vec<(LifetimeProjection<'tcx, Place<'tcx>>, PlaceExpansion<'tcx>)> =
-            Vec::new();
-        for edge in graph.edges() {
-            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
-                expansion,
-            )) = edge.kind()
-            else {
-                continue;
-            };
-            let base = expansion.base();
-            let (Some(LifetimeProjectionLabel::Location(_)), Some(place)) =
-                (base.label(), base.base().as_current_place())
-            else {
-                continue;
-            };
-            if place.as_owned_place(ctxt).is_none() {
-                continue;
-            }
-            let Some(part) = expansion
-                .expansion()
-                .first()
-                .map(|part| part.base().place())
-            else {
-                continue;
-            };
-            let Some(base_rp) = place
-                .lifetime_projections(ctxt)
-                .into_iter()
-                .find(|rp| rp.region_idx() == base.region_idx())
-            else {
-                continue;
-            };
-            let place_expansion = place.expand_one_level(part, ctxt)?;
-            let readable = place_expansion.expansion().into_iter().all(|part| {
-                self.place_capabilities
-                    .get(part, ctxt)
-                    .is_some_and(|capability| !capability.is_write())
-            });
-            let expanded = own.edges().any(|own_edge| {
-                matches!(
-                    own_edge.kind(),
-                    BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
-                        own_expansion,
-                    )) if own_expansion.base().base().as_current_place() == Some(place)
-                        && own_expansion.base().region_idx() == base.region_idx()
-                )
-            });
-            let Some(place_expansion) =
-                place_expansion.place_expansion_for_region(base_rp.region(ctxt.ctxt()), ctxt)
-            else {
-                continue;
-            };
-            if !readable
-                || expanded
-                || own
-                    .edges_blocking(base.with_label(None, ctxt).into(), ctxt)
+        let candidates = graph
+            .edges()
+            .filter_map(|edge| match edge.kind() {
+                BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) => Some(expansion.clone()),
+                _ => None,
+            })
+            // The expansion is of a snapshot of a current owned place's
+            // projection, as lending a part of the place makes it.
+            .filter(|expansion| {
+                let base = expansion.base();
+                matches!(base.label(), Some(LifetimeProjectionLabel::Location(_)))
+                    && base
+                        .base()
+                        .as_current_place()
+                        .is_some_and(|place| place.as_owned_place(ctxt).is_some())
+            })
+            // `self` does not expand the projection, under any label.
+            .filter(|expansion| {
+                let base = expansion.base();
+                !own.edges().any(|own_edge| {
+                    matches!(
+                        own_edge.kind(),
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(own_expansion),
+                        ) if own_expansion.base().base() == base.base()
+                            && own_expansion.base().region_idx() == base.region_idx()
+                    )
+                })
+            })
+            // The current projection is not blocked in `self`.
+            .filter(|expansion| {
+                own.edges_blocking(expansion.base().with_label(None, ctxt).into(), ctxt)
                     .next()
-                    .is_some()
-                || missing.iter().any(|(rp, _)| *rp == base_rp)
-            {
-                continue;
-            }
-            missing.push((base_rp, place_expansion));
-        }
-        Ok(missing)
+                    .is_none()
+            })
+            // The projection of the current place, and the expansion of the
+            // place into the parts.
+            .filter_map(|expansion| {
+                let base = expansion.base();
+                let place = base.base().as_current_place()?;
+                let part = expansion.expansion().first()?.base().place();
+                let base_rp = place
+                    .lifetime_projections(ctxt)
+                    .into_iter()
+                    .find(|rp| rp.region_idx() == base.region_idx())?;
+                Some(
+                    place
+                        .expand_one_level(part, ctxt)
+                        .map(|place_expansion| (base_rp, place_expansion)),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = HashSet::default();
+        Ok(candidates
+            .into_iter()
+            // `self` can read the parts, which the snapshot is taken of.
+            .filter(|(_, place_expansion)| {
+                place_expansion.expansion().into_iter().all(|part| {
+                    self.place_capabilities
+                        .get(part, ctxt)
+                        .is_some_and(|capability| !capability.is_write())
+                })
+            })
+            .filter_map(|(base_rp, place_expansion)| {
+                let place_expansion = place_expansion
+                    .place_expansion_for_region(base_rp.region(ctxt.ctxt()), ctxt)?;
+                Some((base_rp, place_expansion))
+            })
+            // Each projection once, where several paths lend a part of it.
+            .filter(|(base_rp, _)| seen.insert(*base_rp))
+            .collect())
     }
 
     /// Adds to `self`, the state after `block` on a path to a join, the
