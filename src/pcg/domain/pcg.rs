@@ -6,11 +6,11 @@ use crate::{
     borrow_pcg::{
         action::PermissionSemantics,
         borrow_pcg_edge::BorrowPcgEdge,
-        borrow_pcg_expansion::BorrowPcgExpansion,
+        borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
         edge_data::LabelNodePredicate,
         graph::{BorrowsGraph, join::JoinBorrowsArgs},
-        region_projection::LifetimeProjection,
+        region_projection::{LifetimeProjection, LifetimeProjectionLabel},
         state::{BorrowStateMutRef, BorrowStateRef, BorrowsState, BorrowsStateLike},
     },
     borrows_imgcat_debug,
@@ -20,7 +20,7 @@ use crate::{
     pcg::{
         CapabilityKind,
         ctxt::{AnalysisCtxt, HasSettings},
-        obtain::{ObtainType, PlaceObtainer, expand::PlaceExpander},
+        obtain::{LabelForLifetimeProjection, ObtainType, PlaceObtainer, expand::PlaceExpander},
         owned_state::OwnedPcg,
         place_capabilities::{PlaceCapabilities, PlaceCapabilitiesReader},
         triple::Triple,
@@ -449,6 +449,16 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             }
             actions.extend(slf.bridge_loop_expansions(target, self_block, other_block, ctxt)?);
         } else {
+            let mut applied = AppliedActions::default();
+            slf.add_lifetime_projection_snapshots(
+                target.borrow.graph(),
+                self_block,
+                Some(&mut applied),
+                ctxt,
+            )?;
+            actions.extend(PcgActions::new(
+                applied.actions.into_iter().map(|a| a.action).collect(),
+            ));
             for kind in slf.missing_lifetime_projection_views(target.borrow.graph(), ctxt) {
                 actions.push(
                     BorrowPcgAction::add_edge(
@@ -517,6 +527,124 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             ));
         }
         result
+    }
+
+    /// The expansions in `graph` of lifetime projections of owned places
+    /// into snapshots that `self` lacks and can add, each as the projection
+    /// and the expansion of its place: those of a current place's lifetime
+    /// projection labelled as a snapshot, which lending a part of the place
+    /// creates (see `expand_lifetime_projection`), where `self` does not
+    /// expand the projection, it is not blocked in `self`, and `self` can
+    /// read the place's parts, which the snapshot is taken of.
+    fn missing_lifetime_projection_snapshots(
+        &self,
+        graph: &BorrowsGraph<'tcx>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Result<Vec<(LifetimeProjection<'tcx, Place<'tcx>>, PlaceExpansion<'tcx>)>, PcgError> {
+        let own = self.borrow.graph();
+        let mut missing: Vec<(LifetimeProjection<'tcx, Place<'tcx>>, PlaceExpansion<'tcx>)> =
+            Vec::new();
+        for edge in graph.edges() {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind()
+            else {
+                continue;
+            };
+            let base = expansion.base();
+            let (Some(LifetimeProjectionLabel::Location(_)), Some(place)) =
+                (base.label(), base.base().as_current_place())
+            else {
+                continue;
+            };
+            if place.as_owned_place(ctxt).is_none() {
+                continue;
+            }
+            let Some(part) = expansion
+                .expansion()
+                .first()
+                .map(|part| part.base().place())
+            else {
+                continue;
+            };
+            let Some(base_rp) = place
+                .lifetime_projections(ctxt)
+                .into_iter()
+                .find(|rp| rp.region_idx() == base.region_idx())
+            else {
+                continue;
+            };
+            let place_expansion = place.expand_one_level(part, ctxt)?;
+            let readable = place_expansion.expansion().into_iter().all(|part| {
+                self.place_capabilities
+                    .get(part, ctxt)
+                    .is_some_and(|capability| !capability.is_write())
+            });
+            let expanded = own.edges().any(|own_edge| {
+                matches!(
+                    own_edge.kind(),
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                        own_expansion,
+                    )) if own_expansion.base().base().as_current_place() == Some(place)
+                        && own_expansion.base().region_idx() == base.region_idx()
+                )
+            });
+            let Some(place_expansion) =
+                place_expansion.place_expansion_for_region(base_rp.region(ctxt.ctxt()), ctxt)
+            else {
+                continue;
+            };
+            if !readable
+                || expanded
+                || own
+                    .edges_blocking(base.with_label(None, ctxt).into(), ctxt)
+                    .next()
+                    .is_some()
+                || missing.iter().any(|(rp, _)| *rp == base_rp)
+            {
+                continue;
+            }
+            missing.push((base_rp, place_expansion));
+        }
+        Ok(missing)
+    }
+
+    /// Adds to `self`, the state after `block` on a path to a join, the
+    /// expansions into snapshots that `graph`, another path's state, has (see
+    /// `missing_lifetime_projection_snapshots`), with snapshots after `block`,
+    /// and records the actions in `applied`. A join adds them to the
+    /// predecessors that lack them, as `bridge` reports on their edges: the
+    /// parts of the projection are then current on every path, rather than
+    /// on some paths only, where using one after the join would use a part
+    /// that the other paths have not expanded.
+    pub(crate) fn add_lifetime_projection_snapshots(
+        &mut self,
+        graph: &BorrowsGraph<'tcx>,
+        block: mir::BasicBlock,
+        applied: Option<&mut AppliedActions<'tcx>>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgError> {
+        let missing = self.missing_lifetime_projection_snapshots(graph, ctxt)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let snapshot = SnapshotLocation::After(block);
+        let mut obtainer = PlaceObtainer::new(
+            PcgMutRef::from(&mut *self),
+            applied,
+            ctxt,
+            ctxt.bc_ctxt().body().terminator_loc(block),
+            snapshot,
+        );
+        for (base_rp, place_expansion) in missing {
+            obtainer.expand_lifetime_projection(
+                base_rp,
+                &place_expansion,
+                LabelForLifetimeProjection::NewLabelAtCurrentLocation(snapshot),
+                ctxt,
+            )?;
+        }
+        Ok(())
     }
 
     /// The expansions in `graph` of lifetime projections of owned places
