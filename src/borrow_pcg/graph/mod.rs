@@ -273,15 +273,33 @@ impl<'tcx> BorrowsGraph<'tcx> {
                         let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
                             return None;
                         };
-                        borrow.is_mut().then(|| {
-                            (
-                                edge.to_owned_edge(),
-                                BorrowPcgEdge::new(
-                                    borrow.reassigned(borrow.assigned_ref(), Some(holder)).into(),
-                                    edge.conditions.clone(),
-                                ),
-                            )
-                        })
+                        if !borrow.is_mut() {
+                            return None;
+                        }
+                        // The reference as a part of `holder`, so that the
+                        // regions in its type are those of `holder`'s type.
+                        let reference = borrow.assigned_ref();
+                        let rest = reference
+                            .place()
+                            .projection
+                            .get(holder.place().projection.len()..)?;
+                        let place = rest
+                            .iter()
+                            .try_fold(holder.place(), |place, elem| {
+                                place.project_deeper(*elem, ctxt)
+                            })
+                            .ok()?;
+                        let reference = MaybeLabelledPlace::new(
+                            place,
+                            crate::pcg::MaybeHasLocation::location(&reference),
+                        );
+                        Some((
+                            edge.to_owned_edge(),
+                            BorrowPcgEdge::new(
+                                borrow.reassigned(reference, Some(holder)).into(),
+                                edge.conditions.clone(),
+                            ),
+                        ))
                     })
                     .collect::<Vec<_>>()
             })
