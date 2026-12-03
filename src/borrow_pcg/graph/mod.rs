@@ -282,9 +282,19 @@ impl<'tcx> BorrowsGraph<'tcx> {
                     return vec![];
                 };
                 // The part that a held borrow's reference is in holds it.
+                // The expansion of a snapshot is added before the base's
+                // current projection is labelled as that snapshot, so the
+                // borrows the current projection holds move too.
                 let parts = expansion.expansion();
+                let mut bases = vec![expansion.base()];
+                if let PcgNode::LifetimeProjection(base) = expansion.base()
+                    && let Some(LifetimeProjectionLabel::Location(_)) = base.label()
+                    && !self.contains(base, ctxt)
+                {
+                    bases.push(PcgNode::LifetimeProjection(base.with_label(None, ctxt)));
+                }
                 self.held_borrow_moves_from(
-                    &[expansion.base()],
+                    &bases,
                     |borrow| {
                         parts.iter().find_map(|part| match part {
                             PcgNode::LifetimeProjection(part)
