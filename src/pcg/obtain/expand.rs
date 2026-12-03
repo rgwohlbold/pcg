@@ -457,58 +457,65 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                 expansion.place_expansion_for_region(base_rp.region(ctxt.ctxt()), ctxt)
             {
                 tracing::debug!("Expand {}", base_rp.display_string(ctxt.bc_ctxt()));
-                let mut expansion = BorrowPcgExpansion::new_lifetime_projection_expansion(
-                    base_rp,
-                    &place_expansion,
-                    ctxt,
-                )?;
                 let expansion_label = self.label_for_rp(base_rp, changed, obtain_type, ctxt);
-                if let Some(label) = expansion_label.label() {
-                    expansion.label_lifetime_projections(
-                        &LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
-                        Some(label.into()),
-                        ctxt.bc_ctxt(),
-                    );
-                }
-                // The base's other occurrences are labelled before the
-                // expansion is added, so that the renaming precedes the edge
-                // that refers to the new name.
-                if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) =
-                    expansion_label
-                {
-                    self.apply_action(
-                        BorrowPcgAction::label_lifetime_projection(
-                            LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
-                            Some(label.into()),
-                            "expand_region_projections_one_level: create new RP label",
-                        )
-                        .into(),
-                    )?;
-                }
-                self.apply_action(
-                    BorrowPcgAction::add_edge(
-                        BorrowPcgEdge::new(
-                            BorrowPcgEdgeKind::BorrowPcgExpansion(expansion.clone()),
-                            self.path_conditions(),
-                        ),
-                        "expand_region_projections_one_level",
-                    )
-                    .into(),
-                )?;
-                if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) =
-                    expansion_label
-                {
-                    let expansion_rps = expansion
-                        .expansion()
-                        .iter()
-                        .map(|node| {
-                            node.to_pcg_node(ctxt.bc_ctxt())
-                                .expect_lifetime_projection()
-                        })
-                        .collect::<Vec<_>>();
-                    self.connect_snapshot_to_parts(base_rp, label, &expansion_rps, ctxt)?;
-                }
+                self.expand_lifetime_projection(base_rp, &place_expansion, expansion_label, ctxt)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Expands `base_rp` into the lifetime projections of `place_expansion`;
+    /// with a new label, `base_rp` becomes a snapshot at it, which the parts
+    /// give back to through its future node (see `connect_snapshot_to_parts`).
+    fn expand_lifetime_projection(
+        &mut self,
+        base_rp: LifetimeProjection<'tcx, Place<'tcx>>,
+        place_expansion: &PlaceExpansion<'tcx>,
+        expansion_label: LabelForLifetimeProjection,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx> + HasSettings<'a>,
+    ) -> Result<(), PcgError> {
+        let mut expansion =
+            BorrowPcgExpansion::new_lifetime_projection_expansion(base_rp, place_expansion, ctxt)?;
+        if let Some(label) = expansion_label.label() {
+            expansion.label_lifetime_projections(
+                &LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
+                Some(label.into()),
+                ctxt.bc_ctxt(),
+            );
+        }
+        // The base's other occurrences are labelled before the
+        // expansion is added, so that the renaming precedes the edge
+        // that refers to the new name.
+        if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) = expansion_label {
+            self.apply_action(
+                BorrowPcgAction::label_lifetime_projection(
+                    LabelNodePredicate::equals_lifetime_projection(base_rp.into()),
+                    Some(label.into()),
+                    "expand_region_projections_one_level: create new RP label",
+                )
+                .into(),
+            )?;
+        }
+        self.apply_action(
+            BorrowPcgAction::add_edge(
+                BorrowPcgEdge::new(
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion.clone()),
+                    self.path_conditions(),
+                ),
+                "expand_region_projections_one_level",
+            )
+            .into(),
+        )?;
+        if let LabelForLifetimeProjection::NewLabelAtCurrentLocation(label) = expansion_label {
+            let expansion_rps = expansion
+                .expansion()
+                .iter()
+                .map(|node| {
+                    node.to_pcg_node(ctxt.bc_ctxt())
+                        .expect_lifetime_projection()
+                })
+                .collect::<Vec<_>>();
+            self.connect_snapshot_to_parts(base_rp, label, &expansion_rps, ctxt)?;
         }
         Ok(())
     }
