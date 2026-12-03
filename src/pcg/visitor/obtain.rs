@@ -282,43 +282,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
-    /// Before `edge`, the expansion of a current lifetime projection, is
-    /// removed returning its parts' contents to its base: makes the mutable
-    /// borrows that a part blocks, whose reference is the part or held by it
-    /// (see `redirect_borrows_held_by_expanded`), held by the base's place,
-    /// whose lifetime projection then holds the reference.
-    fn redirect_borrows_to_collapsed_holder(
-        &mut self,
-        edge: &BorrowPcgEdge<'tcx>,
-    ) -> Result<(), PcgError> {
-        let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion @ BorrowPcgExpansion::LifetimeProjection(
-            lifetime_projection_expansion,
-        )) = edge.kind()
-        else {
-            return Ok(());
-        };
-        let base = lifetime_projection_expansion.base;
-        if base.label().is_some() {
-            return Ok(());
-        }
-        let to_replace = self.pcg.borrows_graph().borrows_held_by_joined(
-            &expansion.expansion(),
-            base.base(),
-            self.ctxt.bc_ctxt(),
-        );
-        for (to_remove, to_insert) in to_replace {
-            self.record_and_apply_action(
-                BorrowPcgAction::replace_edge(
-                    to_remove,
-                    to_insert,
-                    "redirect the borrows held by the parts of a collapsed lifetime projection",
-                )
-                .into(),
-            )?;
-        }
-        Ok(())
-    }
-
     #[tracing::instrument(skip(self, edge))]
     pub(crate) fn remove_edge_and_perform_associated_state_updates(
         &mut self,
@@ -345,7 +308,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 expansion,
             )) = edge.kind()
                 && expansion.base.base().is_current()
-                && self.ctxt.bc().is_dead(expansion.base.base().into(), self.location())
+                && self
+                    .ctxt
+                    .bc()
+                    .is_dead(expansion.base.base().into(), self.location())
                 && self
                     .pcg
                     .borrows_graph()
@@ -357,8 +323,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     .is_none()
             {
                 semantics = PermissionSemantics::Ignore;
-            } else {
-                self.redirect_borrows_to_collapsed_holder(edge)?;
             }
         }
         self.record_and_apply_action(
@@ -695,6 +659,18 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ctxt: HasBorrowCheckerCtxt<'a, 'tcx> + HasSettings<'a>,
     {
         tracing::debug!("Applying Action: {}", action.debug_line(self.ctxt));
+        // An action that splits or joins a lifetime projection is preceded by
+        // the moves of the borrows held there.
+        if let PcgAction::Borrow(borrow_action) = &action {
+            let moves = self
+                .pcg
+                .borrow
+                .graph
+                .held_borrow_moves(&borrow_action.kind, self.ctxt.bc_ctxt());
+            for moved in moves {
+                self.record_and_apply_action(moved.into())?;
+            }
+        }
         // Applying a label action records the nodes it renamed in it. A
         // regain records them in a label action following it.
         let mut regained_renames = None;

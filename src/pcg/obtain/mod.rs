@@ -465,13 +465,9 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         Ok(())
     }
 
-    /// Removes the expansion of the unlabelled lifetime projection `rp` by the
-    /// parts of a collapsed place with `guide` if nothing but the expansion is
-    /// attached to the parts: then `rp` was not changed through the expansion
-    /// and still holds what the parts do, so the expansion records nothing.
     /// Before the collapse of `place` joins the lifetime projections of its
-    /// parts `parts` into its own: makes the borrows they block held by
-    /// `place` (see `BorrowsGraph::borrows_held_by_joined`).
+    /// parts `parts` into its own: makes the held mutable borrows they block
+    /// held by `place` (see `BorrowsGraph::held_borrow_moves`).
     fn redirect_borrows_to_collapsed_place<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
         place: Place<'tcx>,
@@ -482,24 +478,22 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             .iter()
             .map(|part| PcgNode::LifetimeProjection(*part))
             .collect::<Vec<_>>();
-        let to_replace = self.borrows_state().graph.borrows_held_by_joined(
+        let moves = self.borrows_state().graph.held_borrow_moves_from(
             &parts,
-            place.into(),
+            |_| Some(place.into()),
             ctxt.bc_ctxt(),
         );
-        for (to_remove, to_insert) in to_replace {
-            self.apply_action(
-                BorrowPcgAction::replace_edge(
-                    to_remove,
-                    to_insert,
-                    "redirect the borrows held by the parts of a collapsed place",
-                )
-                .into(),
-            )?;
+        for action in moves {
+            self.apply_action(action.into())?;
         }
         Ok(())
     }
 
+    /// Removes the expansion of the unlabelled lifetime projection `rp` by the
+    /// parts of a collapsed place with `guide` if nothing but the expansion
+    /// and held mutable borrows, which the removal moves to `rp`, is attached to
+    /// the parts: then `rp` was not changed through the expansion and still
+    /// holds what the parts do, so the expansion records nothing.
     fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
         rp: LocalLifetimeProjection<'tcx>,
@@ -534,31 +528,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                                 .all(|other| {
                                     other.kind == edge.kind
                                         || matches!(other.kind, BorrowPcgEdgeKind::Borrow(borrow)
-                                            if borrow.is_mut())
+                                            if borrow.is_mut() && borrow.holder().is_some())
                                 })
                     })
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .collect::<Vec<_>>();
         for edge in edges {
-            let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind() else {
-                unreachable!()
-            };
-            let to_replace = self.borrows_state().graph.borrows_held_by_joined(
-                &expansion.expansion(),
-                rp.base(),
-                ctxt.bc_ctxt(),
-            );
-            for (to_remove, to_insert) in to_replace {
-                self.apply_action(
-                    BorrowPcgAction::replace_edge(
-                        to_remove,
-                        to_insert,
-                        "redirect the borrows held by the parts of a collapsed place",
-                    )
-                    .into(),
-                )?;
-            }
             self.apply_action(
                 BorrowPcgAction::remove_edge(
                     edge,

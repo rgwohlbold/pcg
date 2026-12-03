@@ -674,6 +674,14 @@ impl<'tcx> AbsExpander<'_, '_, 'tcx> {
 impl<'tcx> ActionApplier<'tcx> for AbsExpander<'_, '_, 'tcx> {
     fn apply_action(&mut self, action: PcgAction<'tcx>) -> Result<(), crate::error::PcgError> {
         tracing::debug!("applying action: {}", action.debug_line(self.ctxt));
+        if let PcgAction::Borrow(borrow_action) = &action {
+            for moved in self
+                .graph
+                .held_borrow_moves(&borrow_action.kind, self.ctxt.bc_ctxt())
+            {
+                self.apply_action(moved.into())?;
+            }
+        }
         match action {
             PcgAction::Borrow(action) => match action.kind {
                 BorrowPcgActionKind::AddEdge { edge } => {
