@@ -164,11 +164,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             // A removal can label places, renaming other edges (removing a
             // deref edge labels the dereferenced place), so the leaves are
             // identified again after each removal.
-            let action = edges_to_remove
-                .removal_actions()
-                .into_iter()
-                .next()
-                .unwrap();
+            let action = self.holder_expansion_first(edges_to_remove.removal_actions());
             match action {
                 RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
                     self.remove_deref_edges_to(place, edges, &reason)?;
@@ -336,6 +332,40 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .blocked_nodes(self.ctxt)
                     .any(|input| local(input).is_some_and(|l| l != post_state))
         })
+    }
+
+    /// The first of `actions`, unless it removes a mutable borrow whose
+    /// reference is stored in a part of a current lifetime projection's
+    /// expansion that `actions` also remove: that expansion is collapsed
+    /// first, which moves the borrow to its base. Removing the borrow then
+    /// expands the base down to the reference again, and the collapse does
+    /// not need what the reference held after the borrow gave it back.
+    fn holder_expansion_first(&self, mut actions: Vec<RemovalAction<'tcx>>) -> RemovalAction<'tcx> {
+        let ctxt = self.ctxt;
+        if let Some(RemovalAction::RemoveOtherEdge(edge, _)) = actions.first()
+            && let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind()
+            && borrow.is_mut()
+            && borrow.holder().is_some()
+        {
+            let holder: LocalNode<'tcx> =
+                PcgNode::LifetimeProjection(borrow.assigned_lifetime_projection(ctxt));
+            if let Some(index) = actions.iter().position(|action| {
+                let RemovalAction::RemoveOtherEdge(candidate, _) = action else {
+                    return false;
+                };
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(
+                    expansion @ BorrowPcgExpansion::LifetimeProjection(projection_expansion),
+                ) = candidate.kind()
+                else {
+                    return false;
+                };
+                projection_expansion.base.label().is_none()
+                    && expansion.expansion().contains(&holder)
+            }) {
+                return actions.swap_remove(index);
+            }
+        }
+        actions.swap_remove(0)
     }
 
     /// The aggregate edge into the holder of `edge`, if `edge` is a borrow
