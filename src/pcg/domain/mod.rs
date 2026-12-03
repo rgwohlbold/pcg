@@ -403,7 +403,11 @@ impl<'a, 'tcx> PendingDataflowState<'a, 'tcx, AnalysisCtxt<'a, 'tcx>> {
                     .map(|incoming| incoming.data.pcg.states.0.post_main.borrow.graph().clone())
                     .collect::<Vec<_>>();
                 for incoming in std::iter::once(&mut first).chain(rest.iter_mut()) {
+                    let block = incoming.ctxt.block;
                     let state = Rc::make_mut(&mut incoming.data.pcg.states.0.post_main);
+                    for graph in &graphs {
+                        state.add_lifetime_projection_snapshots(graph, block, None, ctxt)?;
+                    }
                     for graph in &graphs {
                         for kind in state.missing_lifetime_projection_views(graph, ctxt) {
                             let conditions = state.borrow.validity_conditions.clone();
