@@ -328,9 +328,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
         if semantics == PermissionSemantics::Return {
             // The expansion of a current lifetime projection of a dead place
-            // that no edge is blocked by returns nothing: nothing takes what
-            // the projection holds, and the borrows its parts block are
-            // given back by the parts.
+            // that no other edge is connected to returns nothing: nothing
+            // takes what the projection holds, and the borrows its parts
+            // block are given back by the parts.
             if let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
                 expansion,
             )) = edge.kind()
@@ -339,17 +339,17 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     .ctxt
                     .bc()
                     .is_dead(expansion.base.base().into(), self.location())
-                && self
-                    .pcg
-                    .borrows_graph()
-                    .edges_blocked_by(
-                        PcgNode::LifetimeProjection(expansion.base),
-                        self.ctxt.bc_ctxt(),
-                    )
-                    .next()
-                    .is_none()
             {
-                semantics = PermissionSemantics::Ignore;
+                let base = PcgNode::LifetimeProjection(expansion.base);
+                let graph = self.pcg.borrows_graph();
+                let ctxt = self.ctxt.bc_ctxt();
+                if graph.edges_blocked_by(base, ctxt).next().is_none()
+                    && graph
+                        .edges_blocking(base.into(), ctxt)
+                        .all(|other| other.kind() == edge.kind())
+                {
+                    semantics = PermissionSemantics::Ignore;
+                }
             }
         }
         self.record_and_apply_action(
