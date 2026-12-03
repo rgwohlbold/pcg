@@ -480,7 +480,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             .collect::<Vec<_>>();
         let moves = self.borrows_state().graph.held_borrow_moves_from(
             &parts,
-            |_| Some(place.into()),
+            |_| Some((place.into(), None)),
             ctxt.bc_ctxt(),
         );
         for action in moves {

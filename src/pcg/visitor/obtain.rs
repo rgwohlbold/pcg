@@ -10,7 +10,7 @@ use crate::{
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
-        graph::Conditioned,
+        graph::{BorrowsGraph, Conditioned},
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -297,6 +297,33 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
+        // A borrow whose reference is stored in a part of the place whose
+        // lifetime projection blocks it is given back by the reference: the
+        // projection is expanded down to the reference's first.
+        let (expansions, edge) = match edge.kind() {
+            BorrowPcgEdgeKind::Borrow(borrow) => {
+                let (expansions, borrow) = BorrowsGraph::expansions_to_stored_reference(
+                    borrow,
+                    &edge.conditions,
+                    self.ctxt.bc_ctxt(),
+                )?;
+                (
+                    expansions,
+                    BorrowPcgEdge::new(borrow.into(), edge.conditions.clone()),
+                )
+            }
+            _ => (vec![], edge.clone()),
+        };
+        let edge = &edge;
+        for expansion in &expansions {
+            self.record_and_apply_action(
+                BorrowPcgAction::add_edge(
+                    expansion.clone(),
+                    format!("{context}: expand down to the stored reference"),
+                )
+                .into(),
+            )?;
+        }
         let mut semantics =
             PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
         if semantics == PermissionSemantics::Return {
@@ -397,6 +424,47 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 }
             }
             _ => self.weaken_places_with_dead_lifetime_projections(&edge.value)?,
+        }
+        self.remove_expansions_to_stored_reference(&expansions, context)
+    }
+
+    /// Removes `expansions`, added to give back a borrow by the reference
+    /// stored in a part of a place, deepest first. The reference's projection
+    /// holds nothing once the borrow is given back, so the removals return
+    /// nothing; the borrows that the other parts block move back to the base.
+    fn remove_expansions_to_stored_reference(
+        &mut self,
+        expansions: &[BorrowPcgEdge<'tcx>],
+        context: &str,
+    ) -> Result<(), PcgError> {
+        for expansion in expansions.iter().rev() {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(data)) =
+                expansion.kind()
+            else {
+                unreachable!()
+            };
+            let base = data.base;
+            let parts = data
+                .expansion
+                .iter()
+                .map(|part| PcgNode::LifetimeProjection(*part))
+                .collect::<Vec<_>>();
+            let moves = self.pcg.borrow.graph.held_borrow_moves_from(
+                &parts,
+                |_| Some((base.base(), base.label())),
+                self.ctxt.bc_ctxt(),
+            );
+            for moved in moves {
+                self.record_and_apply_action(moved.into())?;
+            }
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    expansion.clone(),
+                    PermissionSemantics::Ignore,
+                    format!("{context}: the stored reference gave its borrow back"),
+                )
+                .into(),
+            )?;
         }
         Ok(())
     }
@@ -1103,7 +1171,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PlaceExpander<'a, '
             .contains_expansion_to(target, self.ctxt)
     }
 
-    fn borrows_graph(&self) -> &borrow_pcg::graph::BorrowsGraph<'tcx> {
+    fn borrows_graph(&self) -> &BorrowsGraph<'tcx> {
         self.pcg.borrow.graph
     }
 

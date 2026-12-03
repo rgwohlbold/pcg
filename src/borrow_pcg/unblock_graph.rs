@@ -28,7 +28,7 @@ use crate::{
 
 use super::borrow_pcg_edge::{BlockedNode, BorrowPcgEdgeLike};
 use crate::{
-    borrow_pcg::{edge_data::EdgeData, state::BorrowsState},
+    borrow_pcg::{edge_data::EdgeData, graph::BorrowsGraph, state::BorrowsState},
     utils::CompilerCtxt,
 };
 
@@ -124,7 +124,31 @@ impl<'tcx> UnblockGraph<'tcx> {
                         }));
                     }
                 }
-                actions.push(BorrowPcgUnblockAction::new(edge.clone(), semantics));
+                // A borrow whose reference is stored in a part of a place is
+                // given back by the reference, once the place's projection is
+                // expanded down to it (see `expansions_to_stored_reference`).
+                let (expansions, removed) = match edge.kind() {
+                    BorrowPcgEdgeKind::Borrow(borrow) => {
+                        let (expansions, borrow) = BorrowsGraph::expansions_to_stored_reference(
+                            borrow,
+                            edge.conditions(),
+                            ctxt.bc_ctxt(),
+                        )
+                        .map_err(|err| PcgInternalError::new(format!("{err:?}")))?;
+                        (
+                            expansions,
+                            BorrowPcgEdge::new(borrow.into(), edge.conditions().clone()),
+                        )
+                    }
+                    _ => (vec![], edge.clone()),
+                };
+                actions.extend(expansions.iter().map(|expansion| {
+                    BorrowPcgUnblockAction::AddEdge(expansion.clone(), PhantomData)
+                }));
+                actions.push(BorrowPcgUnblockAction::new(removed, semantics));
+                actions.extend(expansions.into_iter().rev().map(|expansion| {
+                    BorrowPcgUnblockAction::new(expansion, PermissionSemantics::Ignore)
+                }));
                 actions.extend(
                     Self::reassembly(edge)
                         .into_iter()
