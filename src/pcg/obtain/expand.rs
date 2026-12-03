@@ -21,7 +21,7 @@ use crate::{
     error::PcgError,
     owned_pcg::{ExpandedPlace, RepackGuide, RepackOp},
     pcg::{
-        CapabilityKind, PcgNodeLike,
+        CapabilityKind, PcgNode, PcgNodeLike,
         obtain::{
             ActionApplier, HasSnapshotLocation, LabelForLifetimeProjection, ObtainType,
             RenderDebugGraph,
@@ -508,7 +508,63 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                         .collect::<Vec<_>>();
                     self.connect_snapshot_to_parts(base_rp, label, &expansion_rps, ctxt)?;
                 }
+                self.redirect_borrows_held_by_expanded(&expansion, ctxt)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Makes the mutable borrows that the base of `expansion`, a lifetime
+    /// projection of the place holding their references, blocks blocked by
+    /// the part of the expansion that holds the reference: the expansion
+    /// moves what the reference gave out into that part, so it is the part
+    /// that gives it back when the borrow expires. The part, the reference
+    /// or a place containing it, becomes the borrow's holder.
+    fn redirect_borrows_held_by_expanded(
+        &mut self,
+        expansion: &BorrowPcgExpansion<'tcx>,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgError> {
+        let parts = expansion
+            .expansion()
+            .into_iter()
+            .filter_map(|node| match node {
+                PcgNode::LifetimeProjection(part) => Some(part.base()),
+                PcgNode::Place(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let to_replace = self
+            .borrows_graph()
+            .edges_blocked_by(expansion.base(), ctxt.bc_ctxt())
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
+                    return None;
+                };
+                if !borrow.is_mut() || borrow.holder().is_none() {
+                    return None;
+                }
+                let reference = borrow.assigned_ref();
+                let part = *parts
+                    .iter()
+                    .find(|part| part.place().is_prefix_of(reference.place()))?;
+                Some((
+                    edge.to_owned_edge(),
+                    BorrowPcgEdge::new(
+                        borrow.reassigned(reference, Some(part)).into(),
+                        edge.conditions.clone(),
+                    ),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (to_remove, to_insert) in to_replace {
+            self.apply_action(
+                BorrowPcgAction::replace_edge(
+                    to_remove,
+                    to_insert,
+                    "redirect the borrows held by an expanded lifetime projection",
+                )
+                .into(),
+            )?;
         }
         Ok(())
     }

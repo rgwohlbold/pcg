@@ -282,6 +282,43 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
+    /// Before `edge`, the expansion of a current lifetime projection, is
+    /// removed returning its parts' contents to its base: makes the mutable
+    /// borrows that a part blocks, whose reference is the part or held by it
+    /// (see `redirect_borrows_held_by_expanded`), held by the base's place,
+    /// whose lifetime projection then holds the reference.
+    fn redirect_borrows_to_collapsed_holder(
+        &mut self,
+        edge: &BorrowPcgEdge<'tcx>,
+    ) -> Result<(), PcgError> {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion @ BorrowPcgExpansion::LifetimeProjection(
+            lifetime_projection_expansion,
+        )) = edge.kind()
+        else {
+            return Ok(());
+        };
+        let base = lifetime_projection_expansion.base;
+        if base.label().is_some() {
+            return Ok(());
+        }
+        let to_replace = self.pcg.borrows_graph().borrows_held_by_joined(
+            &expansion.expansion(),
+            base.base(),
+            self.ctxt.bc_ctxt(),
+        );
+        for (to_remove, to_insert) in to_replace {
+            self.record_and_apply_action(
+                BorrowPcgAction::replace_edge(
+                    to_remove,
+                    to_insert,
+                    "redirect the borrows held by the parts of a collapsed lifetime projection",
+                )
+                .into(),
+            )?;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(skip(self, edge))]
     pub(crate) fn remove_edge_and_perform_associated_state_updates(
         &mut self,
@@ -297,7 +334,33 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
-        let semantics = PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+        let mut semantics =
+            PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+        if semantics == PermissionSemantics::Return {
+            // The expansion of a current lifetime projection of a dead place
+            // that no edge is blocked by returns nothing: nothing takes what
+            // the projection holds, and the borrows its parts block are
+            // given back by the parts.
+            if let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind()
+                && expansion.base.base().is_current()
+                && self.ctxt.bc().is_dead(expansion.base.base().into(), self.location())
+                && self
+                    .pcg
+                    .borrows_graph()
+                    .edges_blocked_by(
+                        PcgNode::LifetimeProjection(expansion.base),
+                        self.ctxt.bc_ctxt(),
+                    )
+                    .next()
+                    .is_none()
+            {
+                semantics = PermissionSemantics::Ignore;
+            } else {
+                self.redirect_borrows_to_collapsed_holder(edge)?;
+            }
+        }
         self.record_and_apply_action(
             BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
         )?;

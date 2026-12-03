@@ -254,6 +254,40 @@ impl<'tcx, P: PcgNodeComponent, VC> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx, P
 }
 
 impl<'tcx> BorrowsGraph<'tcx> {
+    /// The replacements that make the mutable borrows blocked by `parts`, the
+    /// lifetime projections of parts of `holder`, held by `holder`, when the
+    /// parts are joined into `holder`'s projection: the borrows are blocked by
+    /// the projection that holds their references (see
+    /// `redirect_borrows_held_by_expanded`).
+    pub(crate) fn borrows_held_by_joined(
+        &self,
+        parts: &[LocalNode<'tcx>],
+        holder: MaybeLabelledPlace<'tcx>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Vec<(BorrowPcgEdge<'tcx>, BorrowPcgEdge<'tcx>)> {
+        parts
+            .iter()
+            .flat_map(|part| {
+                self.edges_blocked_by(*part, ctxt)
+                    .filter_map(|edge| {
+                        let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
+                            return None;
+                        };
+                        borrow.is_mut().then(|| {
+                            (
+                                edge.to_owned_edge(),
+                                BorrowPcgEdge::new(
+                                    borrow.reassigned(borrow.assigned_ref(), Some(holder)).into(),
+                                    edge.conditions.clone(),
+                                ),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn coupled_edges(&self) -> HashSet<Conditioned<PcgCoupledEdgeKind<'tcx>>> {
         self.edges

@@ -332,6 +332,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     // their nodes are labelled first, as for an aggregate.
                     let future: LocalLifetimeProjection<'tcx> = rp.with_placeholder_label(ctxt);
                     if self.borrows_state().graph.contains(future, ctxt.bc_ctxt()) {
+                        self.redirect_borrows_to_collapsed_place(place, &rp_expansion, ctxt)?;
                         for node in &rp_expansion {
                             if let Some(place) = node.base.as_current_place() {
                                 let labeller = SetLabel(self.prev_snapshot_location());
@@ -391,6 +392,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         )?;
                     }
                     if !still_expanded || changed_elsewhere {
+                        self.redirect_borrows_to_collapsed_place(place, &rp_expansion, ctxt)?;
                         self.create_aggregate_lifetime_projections(rp, rest, &rp_expansion, ctxt)?;
                     } else {
                         self.remove_unchanged_lifetime_projection_expansion(rp, pe.guide(), ctxt)?;
@@ -467,6 +469,37 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
     /// parts of a collapsed place with `guide` if nothing but the expansion is
     /// attached to the parts: then `rp` was not changed through the expansion
     /// and still holds what the parts do, so the expansion records nothing.
+    /// Before the collapse of `place` joins the lifetime projections of its
+    /// parts `parts` into its own: makes the borrows they block held by
+    /// `place` (see `BorrowsGraph::borrows_held_by_joined`).
+    fn redirect_borrows_to_collapsed_place<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
+        &mut self,
+        place: Place<'tcx>,
+        parts: &[LocalLifetimeProjection<'tcx>],
+        ctxt: Ctxt,
+    ) -> Result<(), PcgError> {
+        let parts = parts
+            .iter()
+            .map(|part| PcgNode::LifetimeProjection(*part))
+            .collect::<Vec<_>>();
+        let to_replace = self.borrows_state().graph.borrows_held_by_joined(
+            &parts,
+            place.into(),
+            ctxt.bc_ctxt(),
+        );
+        for (to_remove, to_insert) in to_replace {
+            self.apply_action(
+                BorrowPcgAction::replace_edge(
+                    to_remove,
+                    to_insert,
+                    "redirect the borrows held by the parts of a collapsed place",
+                )
+                .into(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
         rp: LocalLifetimeProjection<'tcx>,
@@ -498,12 +531,34 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                                     PcgNode::LifetimeProjection(*part),
                                     ctxt.bc_ctxt(),
                                 )
-                                .all(|other| other.kind == edge.kind)
+                                .all(|other| {
+                                    other.kind == edge.kind
+                                        || matches!(other.kind, BorrowPcgEdgeKind::Borrow(borrow)
+                                            if borrow.is_mut())
+                                })
                     })
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .collect::<Vec<_>>();
         for edge in edges {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind() else {
+                unreachable!()
+            };
+            let to_replace = self.borrows_state().graph.borrows_held_by_joined(
+                &expansion.expansion(),
+                rp.base(),
+                ctxt.bc_ctxt(),
+            );
+            for (to_remove, to_insert) in to_replace {
+                self.apply_action(
+                    BorrowPcgAction::replace_edge(
+                        to_remove,
+                        to_insert,
+                        "redirect the borrows held by the parts of a collapsed place",
+                    )
+                    .into(),
+                )?;
+            }
             self.apply_action(
                 BorrowPcgAction::remove_edge(
                     edge,
