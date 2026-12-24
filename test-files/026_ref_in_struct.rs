@@ -226,7 +226,7 @@ struct G<I: Iterator> {
 // `*g`'s projection for `'a`, and the write of `y` flows into it.
 fn write_alias_field<'a>(g: &mut G<std::slice::IterMut<'a, i32>>, y: &'a mut i32) {
     g.cur = Some(y);
-    // PCG: bb0[5] post_main: _3 before bb0[5]:PostOperands↓'?10 -> (*g).cur↓'?8
+    // PCG: bb0[5] post_main: borrow: (*g).cur@Some.0 in (*g).cur = &mut  *y
     // PCG: bb0[5] post_main: (*g).cur↓'?8 -> *g↓'?8 FUTURE
 }
 
