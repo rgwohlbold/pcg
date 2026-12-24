@@ -181,18 +181,14 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     if let Some(redirected) =
                         self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
                     {
-                        for action in [
-                            BorrowPcgAction::remove_edge(
+                        self.record_and_apply_action(
+                            BorrowPcgAction::replace_edge(
                                 borrow_pcg_edge.clone(),
-                                "redirect an edge through an expired reborrow to its lender",
-                            ),
-                            BorrowPcgAction::add_edge(
                                 redirected.clone(),
                                 "redirect an edge through an expired reborrow to its lender",
-                            ),
-                        ] {
-                            self.record_and_apply_action(action.into())?;
-                        }
+                            )
+                            .into(),
+                        )?;
                         borrow_pcg_edge = redirected;
                     }
                     let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
@@ -501,14 +497,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 continue;
             };
             self.record_and_apply_action(
-                BorrowPcgAction::remove_edge(
+                BorrowPcgAction::replace_edge(
                     BorrowPcgEdge::new(borrow.into(), conditions.clone()),
-                    "redirect the borrows held by an aggregate's target",
-                )
-                .into(),
-            )?;
-            self.record_and_apply_action(
-                BorrowPcgAction::add_edge(
                     BorrowPcgEdge::new(redirected.into(), conditions),
                     "redirect the borrows held by an aggregate's target",
                 )
