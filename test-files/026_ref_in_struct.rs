@@ -115,7 +115,7 @@ fn write_on_one_path<'a>(mut t: T<'a>, y: &'a i32, c: bool) -> T<'a> {
         t.r = y;
     }
     *n += 1;
-    // PCG: bb4[3] post_main: t.r before bb4[1]:PreOperands↓'?6 -> t before bb4[1]:PostOperands↓'?6
+    // PCG: bb4[3] post_main: t.r before bb4[1]:PreOperands↓'?6 -> t before bb4[1]:PostOperands↓'?6 under conditions bb0 -> bb1
     t
 }
 
