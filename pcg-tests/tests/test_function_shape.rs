@@ -473,3 +473,32 @@ impl<'a> FromMutref<'a> for &'a mut i32 {
         assert_shape_eq_with_formatter(&sig_shape, &expected, Some(&formatter));
     })
 }
+
+/// Normalizing `identity_fn_sig` resolves `<S<'a> as Get>::Out` to `&'a mut i32`,
+/// so the signature shape matches the call shape with `arg(0, 0) -> result(0)`.
+#[test]
+fn test_assoc_type_output() {
+    let input = r#"
+        trait Get {
+            type Out;
+        }
+        struct S<'a>(&'a mut i32);
+        impl<'a> Get for S<'a> {
+            type Out = &'a mut i32;
+        }
+
+        fn caller() {
+            let mut x = 0i32;
+            let _r = get(S(&mut x));
+        }
+
+        fn get<'a>(s: S<'a>) -> <S<'a> as Get>::Out {
+            s.0
+        }
+    "#;
+    run_pcg_on_str(input, BodySelector::FirstFunction, true, |analysis| {
+        let call_shape = sig_and_call_shapes(analysis.ctxt(), "get");
+        let expected = make_shape(&[arg_in(0, 0)], &[result(0)], &[(arg_in(0, 0), result(0))]);
+        assert_shape_eq(&call_shape, &expected);
+    });
+}
