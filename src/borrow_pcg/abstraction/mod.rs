@@ -520,6 +520,35 @@ impl<'tcx> FunctionData<'tcx> {
         ))
     }
 
+    /// Returns the lifetime that `node` refers to in [`Self::shape`].
+    ///
+    /// Needed because shape nodes include trait-bound lifetimes on type
+    /// parameters, whereas body places do not, so their indices do not match.
+    // TODO: include trait-bound lifetimes in body places so shape and body
+    // indices match and this lookup is no longer needed.
+    pub fn shape_node_lifetime<Ctxt: HasTyCtxt<'tcx> + Copy>(
+        self,
+        node: FunctionShapeNode<Generalized>,
+        ctxt: Ctxt,
+    ) -> Result<Option<GeneralizedLifetime<'tcx>>, MakeFunctionShapeError>
+    where
+        PcgRegion<'tcx>: DisplayWithCtxt<Ctxt>,
+    {
+        let source = self.shape_data_source(ctxt.tcx())?;
+        Ok(match node.base() {
+            ArgIdxOrResult::Argument(arg) => source
+                .input_arg_projections(ctxt)
+                .into_iter()
+                .find(|p| p.base == arg && p.region_idx == node.region_idx())
+                .map(|p| p.region),
+            ArgIdxOrResult::Result => source
+                .result_projections(ctxt)
+                .into_iter()
+                .find(|p| p.region_idx == node.region_idx())
+                .map(|p| p.region),
+        })
+    }
+
     pub fn coupled_edges(
         self,
         tcx: ty::TyCtxt<'tcx>,
