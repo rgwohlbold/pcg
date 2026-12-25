@@ -169,7 +169,6 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
         }
         for (rp, parts) in to_snapshot {
             self.snapshot_expanded_lifetime_projection(
-                base,
                 rp,
                 self.prev_snapshot_location(),
                 &parts,
@@ -491,7 +490,6 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                         })
                         .collect::<Vec<_>>();
                     self.snapshot_expanded_lifetime_projection(
-                        base,
                         base_rp,
                         label,
                         &expansion_rps,
@@ -504,11 +502,10 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
     }
 
     /// Labels `base_rp`, which is expanded into `expansion_rps`, as a snapshot
-    /// at `label`, and, for a borrowed place or a mutable reference, connects
-    /// the snapshot to the parts through placeholder edges.
+    /// at `label`, and connects the snapshot to the parts through placeholder
+    /// edges.
     fn snapshot_expanded_lifetime_projection(
         &mut self,
-        base: Place<'tcx>,
         base_rp: LifetimeProjection<'tcx, Place<'tcx>>,
         label: SnapshotLocation,
         expansion_rps: &[LifetimeProjection<'tcx>],
@@ -522,18 +519,14 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             )
             .into(),
         )?;
-
-        // Don't add placeholder edges for owned expansions, unless it's a deref
-        if base.as_borrowed_place(ctxt).is_some() || base.is_mut_ref(ctxt) {
-            let old_rp_base = base_rp.with_label(Some(label.into()), ctxt);
-            self.add_and_update_placeholder_edges(
-                old_rp_base.into(),
-                expansion_rps,
-                "obtain",
-                ctxt,
-            )?;
-        }
-        Ok(())
+        let old_rp_base = base_rp.with_label(Some(label.into()), ctxt);
+        self.add_and_update_placeholder_edges(
+            old_rp_base.into(),
+            expansion_rps,
+            FutureEdgeKind::FromExpansion,
+            "obtain",
+            ctxt,
+        )
     }
 
     /// Performs bookkeeping for future nodes in the case where capability from
@@ -541,8 +534,8 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
     /// (unlabelled) `expansion_rps`, but will eventually be transferred back to
     /// `origin_rp`.
     ///
-    /// This happens in the case of borrows and expansions of borrowed places,
-    /// in which case `origin_rp` is labelled.
+    /// This happens in the case of borrows and expansions of places, in which
+    /// case `origin_rp` is labelled.
     /// We also use this for constructing loop abstractions where `origin_rp`
     /// is unlabelled (the labels are added in a later stage).
     ///
@@ -551,7 +544,8 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
     /// Adds a node `future_rp` which is the future node for `origin_rp`.
     ///
     /// 1. Add a Future edge from `origin_rp` to `future_rp`
-    /// 2. Add Future edges from each `expansion_rp` to `future_rp`
+    /// 2. Add Future edges of kind `kind` from each `expansion_rp` to
+    ///    `future_rp`
     /// 3. All Future edges with source `origin_rp` (except for the one
     ///    created in step 1) are modified to now have source `future_rp`
     ///
@@ -559,6 +553,7 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
         &mut self,
         origin_rp: LocalLifetimeProjection<'tcx>,
         expansion_rps: &[LifetimeProjection<'tcx>],
+        kind: FutureEdgeKind,
         context: &str,
         ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
     ) -> Result<(), PcgError> {
@@ -592,7 +587,7 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
                         BorrowFlowEdge::new(
                             *expansion_rp,
                             future_rp,
-                            BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion),
+                            BorrowFlowEdgeKind::Future(kind),
                         )
                         .into(),
                         self.path_conditions(),

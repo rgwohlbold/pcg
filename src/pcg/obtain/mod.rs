@@ -1,5 +1,6 @@
 pub(crate) mod expand;
 
+use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
     borrow_pcg::{
         GeneralizedLifetime,
         action::LabelPlaceReason,
-        borrow_pcg_edge::BorrowPcgEdge,
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
             aggregate::AggregateEdge,
@@ -21,7 +22,7 @@ use crate::{
     },
     error::PcgError,
     r#loop::PlaceUsageType,
-    owned_pcg::{LocalExpansions, RepackCollapse, RepackOp},
+    owned_pcg::{LocalExpansions, RepackCollapse, RepackGuide, RepackOp},
     pcg::{
         CapabilityKind, LabelPlaceConditionally, PcgMutRef, PcgNode, PcgRefLike,
         ctxt::AnalysisCtxt,
@@ -294,7 +295,18 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     Some(context.clone().into()),
                 )))?;
                 for rp in place.lifetime_projections(ctxt) {
+                    let rest = match pe.guide() {
+                        Some(guide) if guide.is_partial() => {
+                            self.remove_partial_lifetime_projection_expansion(rp.into(), guide)?
+                        }
+                        _ => None,
+                    };
                     if !capability.is_exclusive() {
+                        self.remove_unchanged_lifetime_projection_expansion(
+                            rp.into(),
+                            pe.guide(),
+                            ctxt,
+                        )?;
                         continue;
                     }
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
@@ -312,14 +324,43 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                                 .collect::<Vec<_>>()
                         })
                         .collect();
-                    // A projection that is still the unlabelled base of its
+                    let rp: LocalLifetimeProjection<'tcx> = rp.into();
+                    // An expansion that labelled `rp` added its future node,
+                    // which the parts and, after a partial write, the labelled
+                    // `rp` holding the rest flow into: the collapse makes it
+                    // the current version. The parts' places end here, so
+                    // their nodes are labelled first, as for an aggregate.
+                    let future: LocalLifetimeProjection<'tcx> = rp.with_placeholder_label(ctxt);
+                    if self.borrows_state().graph.contains(future, ctxt.bc_ctxt()) {
+                        for node in &rp_expansion {
+                            if let Some(place) = node.base.as_current_place() {
+                                let labeller = SetLabel(self.prev_snapshot_location());
+                                self.borrows_state().graph.label_place(
+                                    (*place).into(),
+                                    LabelPlaceReason::Collapse,
+                                    &labeller,
+                                    ctxt,
+                                );
+                            }
+                        }
+                        self.apply_action(
+                            BorrowPcgAction::label_lifetime_projection(
+                                LabelNodePredicate::equals_lifetime_projection(future),
+                                None,
+                                "collapse: the future node becomes current",
+                            )
+                            .into(),
+                        )?;
+                        continue;
+                    }
+                    // Otherwise `rp` was not labelled by the expansion. A
+                    // projection that is still the unlabelled base of its
                     // expansion, and whose parts get nothing but what the
                     // expansion gives them, was not changed through the
                     // expansion, so the parts need not be aggregated into it.
                     // If a part was changed on another path to here, the
                     // projection's unchanged version is snapshotted, and the
                     // parts make up the current one.
-                    let rp: LocalLifetimeProjection<'tcx> = rp.into();
                     let graph = &self.borrows_state().graph;
                     let is_expansion_of_rp = |kind: &BorrowPcgEdgeKind<'tcx>| {
                         matches!(
@@ -350,7 +391,9 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         )?;
                     }
                     if !still_expanded || changed_elsewhere {
-                        self.create_aggregate_lifetime_projections(rp, &rp_expansion, ctxt)?;
+                        self.create_aggregate_lifetime_projections(rp, rest, &rp_expansion, ctxt)?;
+                    } else {
+                        self.remove_unchanged_lifetime_projection_expansion(rp, pe.guide(), ctxt)?;
                     }
                 }
             }
@@ -420,16 +463,115 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         Ok(())
     }
 
-    /// Only for owned places.
+    /// Removes the expansion of the unlabelled lifetime projection `rp` by the
+    /// parts of a collapsed place with `guide` if nothing but the expansion is
+    /// attached to the parts: then `rp` was not changed through the expansion
+    /// and still holds what the parts do, so the expansion records nothing.
+    fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
+        &mut self,
+        rp: LocalLifetimeProjection<'tcx>,
+        guide: Option<RepackGuide>,
+        ctxt: Ctxt,
+    ) -> Result<(), PcgError> {
+        let graph = &self.borrows_state().graph;
+        let edges = graph
+            .edges()
+            .filter(|edge| {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) = edge.kind
+                else {
+                    return false;
+                };
+                expansion.base == rp
+                    && expansion.guide == guide
+                    && expansion.expansion.iter().all(|part| {
+                        graph
+                            .edges_blocking(
+                                PcgNode::LifetimeProjection(part.rebase()),
+                                ctxt.bc_ctxt(),
+                            )
+                            .next()
+                            .is_none()
+                            && graph
+                                .edges_blocked_by(
+                                    PcgNode::LifetimeProjection(*part),
+                                    ctxt.bc_ctxt(),
+                                )
+                                .all(|other| other.kind == edge.kind)
+                    })
+            })
+            .map(BorrowPcgEdgeLike::to_owned_edge)
+            .collect::<Vec<_>>();
+        for edge in edges {
+            self.apply_action(
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Return,
+                    "collapse: the expansion records nothing",
+                )
+                .into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Removes the expansion of `rp` by a part of its place with `guide` whose
+    /// contents were overwritten, which is kept until the place's expansion is
+    /// collapsed. Returns the expansion's base if it is labelled: `rp`'s
+    /// contents before the write, which hold the rest of the place.
+    fn remove_partial_lifetime_projection_expansion(
+        &mut self,
+        rp: LocalLifetimeProjection<'tcx>,
+        guide: RepackGuide,
+    ) -> Result<Option<LocalLifetimeProjection<'tcx>>, PcgError> {
+        let edges = self
+            .borrows_state()
+            .graph
+            .edges()
+            .filter(|edge| {
+                matches!(
+                    edge.kind,
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                        expansion
+                    )) if expansion.guide == Some(guide)
+                        && expansion.base.base == rp.base
+                        && expansion.base.region_idx == rp.region_idx
+                        && expansion.expansion.iter().all(|node| node.base.is_old())
+                )
+            })
+            .map(BorrowPcgEdgeLike::to_owned_edge)
+            .collect::<Vec<_>>();
+        let mut rest = None;
+        for edge in edges {
+            if let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind()
+                && let PcgNode::LifetimeProjection(base) = expansion.base()
+                && base.label().is_some()
+            {
+                rest = Some(base);
+            }
+            let semantics =
+                PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+            self.apply_action(
+                BorrowPcgAction::remove_edge(edge, semantics, "collapse of a partial expansion")
+                    .into(),
+            )?;
+        }
+        Ok(rest)
+    }
+
+    /// Only for owned places. `rest` holds the contents of `base` that the
+    /// `expansion`, an expansion by a part of the place, does not.
     fn create_aggregate_lifetime_projections<
         Ctxt: HasBorrowCheckerCtxt<'a, 'tcx> + DebugCtxt + HasSettings<'a>,
     >(
         &mut self,
         base: LocalLifetimeProjection<'tcx>,
+        rest: Option<LocalLifetimeProjection<'tcx>>,
         expansion: &[LocalLifetimeProjection<'tcx>],
         ctxt: Ctxt,
     ) -> Result<(), PcgError> {
-        let mut sources = Vec::new();
+        let mut sources = rest.into_iter().map(Into::into).collect::<Vec<_>>();
         for node in expansion {
             if let Some(place) = node.base.as_current_place() {
                 let labeller = SetLabel(self.prev_snapshot_location());
