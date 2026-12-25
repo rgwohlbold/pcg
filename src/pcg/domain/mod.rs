@@ -408,8 +408,40 @@ impl<'a, 'tcx> PendingDataflowState<'a, 'tcx, AnalysisCtxt<'a, 'tcx>> {
                     for graph in &graphs {
                         state.add_lifetime_projection_snapshots(graph, block, None, ctxt)?;
                     }
+                }
+                // A view that some predecessor lacks and cannot add (e.g.
+                // because it has the future node of the view's projection)
+                // is removed from the others, where they can remove it.
+                let mut unjoinable = Vec::new();
+                for incoming in std::iter::once(&first).chain(rest.iter()) {
                     for graph in &graphs {
-                        for kind in state.missing_lifetime_projection_views(graph, ctxt) {
+                        for (kind, can_add) in incoming
+                            .data
+                            .pcg
+                            .states
+                            .0
+                            .post_main
+                            .lacked_lifetime_projection_views(graph, ctxt)
+                        {
+                            if !can_add && !unjoinable.contains(&kind) {
+                                unjoinable.push(kind);
+                            }
+                        }
+                    }
+                }
+                for incoming in std::iter::once(&mut first).chain(rest.iter_mut()) {
+                    let state = Rc::make_mut(&mut incoming.data.pcg.states.0.post_main);
+                    for edge in state
+                        .extra_lifetime_projection_views(|kind| unjoinable.contains(kind), ctxt)
+                    {
+                        state.borrow.graph.remove(edge.kind());
+                    }
+                    for graph in &graphs {
+                        for kind in state
+                            .missing_lifetime_projection_views(graph, ctxt)
+                            .into_iter()
+                            .filter(|kind| !unjoinable.contains(kind))
+                        {
                             let conditions = state.borrow.validity_conditions.clone();
                             state
                                 .borrow
