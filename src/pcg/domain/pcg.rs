@@ -4,10 +4,13 @@ use crate::{
     DebugLines,
     action::{AppliedActions, BorrowPcgAction, OwnedPcgAction, PcgActions},
     borrow_pcg::{
+        action::PermissionSemantics,
+        borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
         edge_data::LabelNodePredicate,
         graph::{BorrowsGraph, join::JoinBorrowsArgs},
+        region_projection::LifetimeProjection,
         state::{BorrowStateMutRef, BorrowStateRef, BorrowsState, BorrowsStateLike},
     },
     borrows_imgcat_debug,
@@ -427,9 +430,138 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 .collect(),
         );
         if ctxt.is_loop_head(other_block) {
+            // A back edge removes the views that the iteration added and the
+            // loop head does not have, before replaying the head's expansions.
+            if ctxt.bc_ctxt().is_back_edge(self_block, other_block) {
+                for edge in slf.extra_lifetime_projection_views(target.borrow.graph(), ctxt) {
+                    actions.push(
+                        BorrowPcgAction::remove_edge(
+                            edge.clone(),
+                            PermissionSemantics::of_removal(
+                                edge.kind(),
+                                PermissionSemantics::Return,
+                            ),
+                            "bridge: a view the loop head does not have",
+                        )
+                        .into(),
+                    );
+                }
+            }
             actions.extend(slf.bridge_loop_expansions(target, self_block, other_block, ctxt)?);
+        } else {
+            for kind in slf.missing_lifetime_projection_views(target.borrow.graph(), ctxt) {
+                actions.push(
+                    BorrowPcgAction::add_edge(
+                        BorrowPcgEdge::new(kind, slf.borrow.validity_conditions.clone()),
+                        "bridge: a view that other paths to the join have",
+                    )
+                    .into(),
+                );
+            }
         }
         Ok(actions)
+    }
+
+    /// The views in `self` (see `missing_lifetime_projection_views`) that
+    /// `graph` lacks and `self` can remove: those whose parts are not
+    /// blocked, i.e. not lent, apart from by views removed before them. A
+    /// view through an enum's variant is a view into the variant whose part
+    /// is expanded by another view, so the views are removed innermost first.
+    pub(crate) fn extra_lifetime_projection_views(
+        &self,
+        graph: &BorrowsGraph<'tcx>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Vec<BorrowPcgEdge<'tcx>> {
+        let own = self.borrow.graph();
+        let current = |node: &LifetimeProjection<'tcx, MaybeLabelledPlace<'tcx>>| {
+            node.label().is_none() && node.base().as_current_place().is_some()
+        };
+        let mut candidates = own
+            .edges()
+            .filter(|edge| {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) = edge.kind()
+                else {
+                    return false;
+                };
+                let base = expansion.base();
+                current(&base)
+                    && base
+                        .base()
+                        .as_current_place()
+                        .is_some_and(|place| place.as_owned_place(ctxt).is_some())
+                    && expansion.expansion().iter().all(current)
+                    && !graph.edges().any(|other| other.kind() == edge.kind())
+            })
+            .collect::<Vec<_>>();
+        let mut removed: Vec<BorrowPcgEdgeKind<'tcx>> = Vec::new();
+        let mut result = Vec::new();
+        while let Some(index) = candidates.iter().position(|edge| {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind()
+            else {
+                unreachable!("the candidates are views")
+            };
+            expansion.expansion().iter().all(|part| {
+                own.edges_blocking((*part).into(), ctxt)
+                    .all(|blocking| removed.contains(blocking.kind()))
+            })
+        }) {
+            let edge = candidates.remove(index);
+            removed.push(edge.kind().clone());
+            result.push(BorrowPcgEdge::new(
+                edge.kind().clone(),
+                edge.conditions.clone(),
+            ));
+        }
+        result
+    }
+
+    /// The expansions in `graph` of lifetime projections of owned places
+    /// that `self` lacks and can add: those of a current lifetime projection
+    /// into the current ones of the place's expansion, which reading through
+    /// the place creates and keeps after the place is collapsed, where the
+    /// lifetime projection is not blocked in `self`. A join adds them to the
+    /// predecessors that lack them, on the edges from those (see `bridge`):
+    /// a view that some paths to the join have is then on every path, rather
+    /// than on some paths only, where adding it again after the join would
+    /// expand it twice on the paths that have it.
+    pub(crate) fn missing_lifetime_projection_views(
+        &self,
+        graph: &BorrowsGraph<'tcx>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Vec<BorrowPcgEdgeKind<'tcx>> {
+        let own = self.borrow.graph();
+        graph
+            .edges()
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) = edge.kind()
+                else {
+                    return None;
+                };
+                let base = expansion.base();
+                let current = |node: &LifetimeProjection<'tcx, MaybeLabelledPlace<'tcx>>| {
+                    node.label().is_none() && node.base().as_current_place().is_some()
+                };
+                if !current(&base)
+                    || base
+                        .base()
+                        .as_current_place()?
+                        .as_owned_place(ctxt)
+                        .is_none()
+                    || !expansion.expansion().iter().all(current)
+                    || own.edges().any(|own_edge| own_edge.kind() == edge.kind())
+                    || own.edges_blocking(base.into(), ctxt).next().is_some()
+                {
+                    return None;
+                }
+                Some(edge.kind().clone())
+            })
+            .collect()
     }
 
     /// Reconcile owned layouts and capabilities. Repacking can update borrow
@@ -476,6 +608,10 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
         ctxt: impl DataflowCtxt<'a, 'tcx>,
     ) -> Result<PcgActions<'tcx>, PcgError> {
         let mut expansions = Vec::new();
+        // The lifetime projections of owned places expanded at the loop head:
+        // `join_owned` expands the places themselves, but not their lifetime
+        // projections.
+        let mut owned_lifetime_expansions = Vec::new();
         for edge in other.borrow.graph().edges() {
             let conditions = edge.conditions.without_branch_choice(self_block);
             // The guide is kept: the target place does not carry the label of
@@ -490,6 +626,21 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                     };
                     (expansion.base(), *target, expansion.guide)
                 }
+                BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) => {
+                    if let (Some(base), Some(target)) = (
+                        expansion.base().base().as_current_place(),
+                        expansion
+                            .expansion()
+                            .first()
+                            .and_then(|target| target.base().as_current_place()),
+                    ) && base.as_owned_place(ctxt).is_some()
+                    {
+                        owned_lifetime_expansions.push((base, target, conditions));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if let (Some(base), Some(target)) = (base.as_current_place(), target.as_current_place())
@@ -497,9 +648,32 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 expansions.push((base, target, guide, conditions));
             }
         }
-        expansions.sort_by_key(|(base, _, _, _)| base.projection.len());
+        // A place expansion or deref replayed below expands the lifetime
+        // projections of its base itself, and one expansion of a base
+        // expands all its lifetime projections.
+        owned_lifetime_expansions.retain(|(base, _, _)| {
+            !expansions
+                .iter()
+                .any(|(other_base, _, _, _)| other_base == base)
+        });
+        owned_lifetime_expansions.sort_by_key(|(base, target, _)| (*base, *target));
+        owned_lifetime_expansions.dedup_by_key(|(base, _, _)| *base);
+        let mut expansions = expansions
+            .into_iter()
+            .map(|(base, target, guide, conditions)| (base, target, guide, conditions, false))
+            .chain(
+                owned_lifetime_expansions
+                    .into_iter()
+                    .map(|(base, target, conditions)| (base, target, None, conditions, true)),
+            )
+            .collect::<Vec<_>>();
+        expansions.sort_by_key(|(base, _, _, _, _)| base.projection.len());
         let mut applied = AppliedActions::default();
-        for (base, target, guide, conditions) in expansions {
+        for (base, target, guide, conditions, lifetimes_only) in expansions {
+            // On a back edge, the expansion is still there from the loop head.
+            if lifetimes_only && self.contains_lifetime_projection_expansion(base, target) {
+                continue;
+            }
             let usage_type =
                 if other.place_capabilities.get(base, ctxt) == Some(CapabilityKind::Read) {
                     PlaceUsageType::Read
@@ -549,7 +723,9 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                     }
                 }
             }
-            if obtainer.expand_place_one_level(base, &expansion, guide, obtain_type, ctxt)? {
+            if lifetimes_only
+                || obtainer.expand_place_one_level(base, &expansion, guide, obtain_type, ctxt)?
+            {
                 // The bridge replays the loop head's expansions, which stand
                 // for the whole loop body, so every projection may change.
                 obtainer.expand_lifetime_projections_one_level(
@@ -564,6 +740,27 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
         Ok(PcgActions::new(
             applied.actions.into_iter().map(|a| a.action).collect(),
         ))
+    }
+
+    /// Whether a lifetime projection of `base` is expanded to one of `target`.
+    fn contains_lifetime_projection_expansion(
+        &self,
+        base: Place<'tcx>,
+        target: Place<'tcx>,
+    ) -> bool {
+        self.borrow.graph().edges().any(|edge| {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind()
+            else {
+                return false;
+            };
+            expansion.base().base().as_current_place() == Some(base)
+                && expansion
+                    .expansion()
+                    .iter()
+                    .any(|node| node.base().as_current_place() == Some(target))
+        })
     }
 
     #[tracing::instrument(skip(self, other, ctxt))]
