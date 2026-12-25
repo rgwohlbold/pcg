@@ -11,6 +11,7 @@ use crate::{
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
         graph::Conditioned,
+        region_projection::LifetimeProjectionLabel,
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -893,24 +894,32 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 )
                 .into(),
             )?;
+            let mut predicate = vec![
+                LabelNodePredicate::PlaceEquals(place),
+                LabelNodePredicate::InSourceNodes,
+                LabelNodePredicate::from_expansion_or_borrow_edge(),
+            ];
             // A place whose storage ends is not written, so nothing new flows
             // out of its future nodes: what flows into them from its
             // borrowers still flows on, and they stay future on both sides
-            // of their future edges.
-            if obtain_type != ObtainType::ForStorageDead {
-                self.record_and_apply_action(
-                    BorrowPcgAction::label_lifetime_projection(
-                        LabelNodePredicate::And(vec![
-                            LabelNodePredicate::PlaceEquals(place),
-                            LabelNodePredicate::InSourceNodes,
-                            LabelNodePredicate::from_expansion_or_borrow_edge(),
-                        ]),
-                        None,
-                        "label place and update related capabilities",
-                    )
-                    .into(),
-                )?;
+            // of their future edges. Its other source nodes, such as an
+            // argument's projections after a call, still become current.
+            if obtain_type == ObtainType::ForStorageDead {
+                predicate.push(
+                    LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
+                        LifetimeProjectionLabel::Future,
+                    ))
+                    .not(),
+                );
             }
+            self.record_and_apply_action(
+                BorrowPcgAction::label_lifetime_projection(
+                    LabelNodePredicate::And(predicate),
+                    None,
+                    "label place and update related capabilities",
+                )
+                .into(),
+            )?;
             self.restore_write_to_unblocked_leaves(place)?;
             self.render_debug_graph(None, "after step 1");
         }
