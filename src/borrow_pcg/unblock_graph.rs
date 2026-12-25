@@ -2,8 +2,26 @@
 use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
+use crate::pcg::PcgNode;
+
 use crate::{
-    borrow_pcg::borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+    borrow_pcg::{
+        borrow_pcg_expansion::internal::BorrowPcgExpansionData,
+        region_projection::{LocalLifetimeProjection, PlaceOrConst},
+    },
+    utils::place::maybe_remote::MaybeRemotePlace,
+};
+
+use crate::{
+    borrow_pcg::{
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+        borrow_pcg_expansion::BorrowPcgExpansion,
+        edge::{
+            aggregate::AggregateEdge,
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, private::FutureEdgeKind},
+            kind::BorrowPcgEdgeKind,
+        },
+    },
     error::PcgInternalError,
     utils::{HasBorrowCheckerCtxt, data_structures::HashSet},
 };
@@ -24,28 +42,27 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
     _marker: PhantomData<&'tcx ()>,
 }
 
-/// An action that removes an edge from the Borrow PCG
+/// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    pub(super) edge: Edge,
-    semantics: PermissionSemantics,
-    _marker: PhantomData<&'tcx ()>,
+pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
+    /// Removes the edge, with what that does with permissions.
+    RemoveEdge(Edge, PermissionSemantics),
+    /// Adds the edge: the aggregate edge that puts a lifetime projection back
+    /// together from the nodes of its expansion once the expansion is
+    /// removed, as collapsing an owned place does.
+    AddEdge(Edge, PhantomData<&'tcx ()>),
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
     pub fn new(edge: Edge, semantics: PermissionSemantics) -> Self {
-        Self {
-            edge,
-            semantics,
-            _marker: PhantomData,
-        }
+        Self::RemoveEdge(edge, semantics)
     }
+
+    /// The edge the action removes or adds.
     pub fn edge(&self) -> &Edge {
-        &self.edge
-    }
-    /// What the removal of the edge does with permissions.
-    pub fn semantics(&self) -> PermissionSemantics {
-        self.semantics
+        match self {
+            Self::RemoveEdge(edge, _) | Self::AddEdge(edge, _) => edge,
+        }
     }
 }
 
@@ -60,8 +77,10 @@ impl<'tcx> UnblockGraph<'tcx> {
         'tcx: 'a,
         UnblockEdge<'tcx>: EdgeData<'tcx, Ctxt>,
     {
+        let all_edges = self.edges.clone();
         let mut edges = self.edges;
         let mut actions = vec![];
+        let mut expanded_again = HashSet::default();
 
         while !edges.is_empty() {
             let mut to_keep = edges.clone();
@@ -69,12 +88,29 @@ impl<'tcx> UnblockGraph<'tcx> {
             let should_kill_edge = |edge: &UnblockEdge<'tcx>| {
                 edge.blocked_by_nodes(ctxt)
                     .all(|node| edges.iter().all(|e| !e.blocks_node(node.into(), ctxt)))
+                    && !edges
+                        .iter()
+                        .any(|place_expansion| Self::put_back_first(place_expansion, edge))
             };
             for edge in &edges {
                 if should_kill_edge(edge) {
+                    // An earlier version gets its permissions back by the
+                    // aggregate edge of `reassembly`.
                     let semantics =
-                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
+                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Ignore);
                     actions.push(BorrowPcgUnblockAction::new(edge.clone(), semantics));
+                    actions.extend(
+                        Self::reassembly(edge)
+                            .into_iter()
+                            .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
+                            .chain(Self::lender_again(edge))
+                            .chain(
+                                Self::earlier_version(edge, &all_edges)
+                                    .into_iter()
+                                    .flatten(),
+                            )
+                            .map(|edge| BorrowPcgUnblockAction::AddEdge(edge, PhantomData)),
+                    );
                     to_keep.remove(edge);
                 }
             }
@@ -86,6 +122,179 @@ impl<'tcx> UnblockGraph<'tcx> {
             edges = to_keep;
         }
         Ok(actions)
+    }
+
+    /// Whether `place_expansion`, an expansion of a place, must be removed
+    /// before `edge`, an expansion of a lifetime projection of the same place:
+    /// putting the projection back together reads the place's own predicates,
+    /// e.g. a `&mut`'s for the lifetimes in its referent, which putting the
+    /// place back together gives back.
+    fn put_back_first(place_expansion: &UnblockEdge<'tcx>, edge: &UnblockEdge<'tcx>) -> bool {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind() else {
+            return false;
+        };
+        let PcgNode::LifetimeProjection(projection) = expansion.base() else {
+            return false;
+        };
+        let place = match place_expansion.kind() {
+            BorrowPcgEdgeKind::Deref(deref) => deref.blocked_place(),
+            BorrowPcgEdgeKind::BorrowPcgExpansion(place_expansion) => {
+                match place_expansion.base() {
+                    PcgNode::Place(place) => place,
+                    PcgNode::LifetimeProjection(_) => return false,
+                }
+            }
+            _ => return false,
+        };
+        projection.base().place() == place.place()
+    }
+
+    /// For the removal of an expansion of an earlier version of a lifetime
+    /// projection into the lifetime projections of all parts of its place,
+    /// the aggregate edge from those into the expanded one. Removing the
+    /// expansion of the latest version puts it back together already. An
+    /// expansion into some of the parts (e.g. an element of an array) is left
+    /// out: the rest of the place is in none of them.
+    fn reassembly(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+            expansion,
+        )) = edge.kind()
+        else {
+            return None;
+        };
+        expansion.base.label()?;
+        if expansion.guide.is_some_and(|guide| guide.is_partial()) {
+            return None;
+        }
+        let sources = expansion
+            .expansion
+            .iter()
+            .map(|node| ((*node).into(), None))
+            .collect();
+        Some(BorrowPcgEdge::new(
+            AggregateEdge::new(sources, None, expansion.base).into(),
+            edge.conditions().clone(),
+        ))
+    }
+}
+
+impl<'tcx> UnblockGraph<'tcx> {
+    /// For the removal of an edge from the referent of a reborrowed place into
+    /// the reborrow of the same lifetime, e.g. `(*x)|'a -> y|'a` for
+    /// `y = &mut *x`, the edge from the reborrow into the referent that stands
+    /// for the referent getting back what the reborrow holds, as a borrow's
+    /// future edge does once the lender becomes current.
+    fn lender_again(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return None;
+        };
+        if !matches!(
+            flow.kind(),
+            BorrowFlowEdgeKind::BorrowOutlives {
+                regions_equal: true
+            }
+        ) {
+            return None;
+        }
+        let PlaceOrConst::Place(MaybeRemotePlace::Local(lender)) = flow.long().base() else {
+            return None;
+        };
+        Some(BorrowPcgEdge::new(
+            BorrowFlowEdge::new(
+                flow.short().into(),
+                flow.long().with_base(lender),
+                BorrowFlowEdgeKind::Future(FutureEdgeKind::FromBorrow),
+            )
+            .into(),
+            edge.conditions().clone(),
+        ))
+    }
+
+    /// For the removal of an edge from an earlier version of a lifetime
+    /// projection into a later one, which holds the same contents once it has
+    /// become current, the edges that give them to the earlier version again:
+    /// the expansion of the later version into the parts of its expansion in
+    /// `edges`, and the aggregate edge from those parts into the earlier one.
+    fn earlier_version(
+        edge: &UnblockEdge<'tcx>,
+        edges: &HashSet<UnblockEdge<'tcx>>,
+    ) -> Option<[UnblockEdge<'tcx>; 2]> {
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return None;
+        };
+        if !flow.kind().is_future_to_self() || flow.short().is_future() {
+            return None;
+        }
+        let PlaceOrConst::Place(MaybeRemotePlace::Local(earlier)) = flow.long().base() else {
+            return None;
+        };
+        let earlier = flow.long().with_base(earlier);
+        let later = flow.short();
+        let parts = edges.iter().find_map(|edge| match edge.kind() {
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) if expansion.base == later
+                && !expansion.guide.is_some_and(|guide| guide.is_partial()) =>
+            {
+                Some(expansion.expansion.clone())
+            }
+            _ => None,
+        })?;
+        let expansion = BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
+            base: later,
+            expansion: parts.clone(),
+            guide: None,
+        });
+        let sources = parts.iter().map(|node| ((*node).into(), None)).collect();
+        Some([
+            BorrowPcgEdge::new(expansion.into(), edge.conditions().clone()),
+            BorrowPcgEdge::new(
+                AggregateEdge::new(sources, None, earlier).into(),
+                edge.conditions().clone(),
+            ),
+        ])
+    }
+
+    /// For the removal of an edge from a part of a place's lifetime projection
+    /// into the projection once it has become current, which stands for the
+    /// projection being put back together from its parts, the expansion of
+    /// the projection into the parts of all such edges in `edges`. It is added
+    /// once per projection, recorded in `expanded_again`.
+    fn reexpansion(
+        edge: &UnblockEdge<'tcx>,
+        edges: &HashSet<UnblockEdge<'tcx>>,
+        expanded_again: &mut HashSet<LocalLifetimeProjection<'tcx>>,
+    ) -> Option<UnblockEdge<'tcx>> {
+        let from_part = |edge: &UnblockEdge<'tcx>| match edge.kind() {
+            BorrowPcgEdgeKind::BorrowFlow(flow)
+                if flow.kind().is_future_from_expansion() && !flow.short().is_future() =>
+            {
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(part)) = flow.long().base() else {
+                    return None;
+                };
+                Some((flow.short(), flow.long().with_base(part)))
+            }
+            _ => None,
+        };
+        let (projection, _) = from_part(edge)?;
+        if !expanded_again.insert(projection) {
+            return None;
+        }
+        let parts = edges
+            .iter()
+            .filter_map(from_part)
+            .filter(|(target, _)| *target == projection)
+            .map(|(_, part)| part)
+            .collect();
+        Some(BorrowPcgEdge::new(
+            BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
+                base: projection,
+                expansion: parts,
+                guide: None,
+            })
+            .into(),
+            edge.conditions().clone(),
+        ))
     }
 }
 
