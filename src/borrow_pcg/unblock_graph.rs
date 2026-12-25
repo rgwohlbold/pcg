@@ -104,6 +104,7 @@ impl<'tcx> UnblockGraph<'tcx> {
                             .into_iter()
                             .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
                             .chain(Self::lender_again(edge))
+                            .chain(Self::borrower_again(edge))
                             .chain(
                                 Self::earlier_version(edge, &all_edges)
                                     .into_iter()
@@ -155,7 +156,7 @@ impl<'tcx> UnblockGraph<'tcx> {
     /// expansion of the latest version puts it back together already. An
     /// expansion into some of the parts (e.g. an element of an array) is left
     /// out: the rest of the place is in none of them.
-    fn reassembly(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+    pub(crate) fn reassembly(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
         let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
             expansion,
         )) = edge.kind()
@@ -184,7 +185,7 @@ impl<'tcx> UnblockGraph<'tcx> {
     /// `y = &mut *x`, the edge from the reborrow into the referent that stands
     /// for the referent getting back what the reborrow holds, as a borrow's
     /// future edge does once the lender becomes current.
-    fn lender_again(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+    pub(crate) fn lender_again(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
         let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
             return None;
         };
@@ -204,6 +205,32 @@ impl<'tcx> UnblockGraph<'tcx> {
                 flow.short().into(),
                 flow.long().with_base(lender),
                 BorrowFlowEdgeKind::Future(FutureEdgeKind::FromBorrow),
+            )
+            .into(),
+            edge.conditions().clone(),
+        ))
+    }
+
+    /// For the removal of a borrow's future edge into a lender that is no
+    /// longer a future node, e.g. `r|'a -> (*x)|'a` once `r = &mut *x` has
+    /// expired, the edge that gives the borrower back what the lender took.
+    fn borrower_again(edge: &UnblockEdge<'tcx>) -> Option<UnblockEdge<'tcx>> {
+        let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind() else {
+            return None;
+        };
+        if !flow.kind().is_future_from_borrow() || flow.short().is_future() {
+            return None;
+        }
+        let PlaceOrConst::Place(MaybeRemotePlace::Local(borrower)) = flow.long().base() else {
+            return None;
+        };
+        Some(BorrowPcgEdge::new(
+            BorrowFlowEdge::new(
+                flow.short().into(),
+                flow.long().with_base(borrower),
+                BorrowFlowEdgeKind::BorrowOutlives {
+                    regions_equal: true,
+                },
             )
             .into(),
             edge.conditions().clone(),
