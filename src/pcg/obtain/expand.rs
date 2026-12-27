@@ -519,6 +519,11 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             )
             .into(),
         )?;
+        // A raw pointer can be used while its target is borrowed, so its
+        // projection is not given back later and gets no future node.
+        if base_rp.base.is_raw_ptr(ctxt) {
+            return Ok(());
+        }
         let old_rp_base = base_rp.with_label(Some(label.into()), ctxt);
         self.add_and_update_placeholder_edges(
             old_rp_base.into(),
