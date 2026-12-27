@@ -266,7 +266,7 @@ struct H<'a> {
 fn write_through_closure_capture<'a>(x: &mut H<'a>, y: &'a mut i32) {
     let mut f = move |y: &'a mut i32| {
         x.r = y;
-        // PCG: bb0[2] post_main: _3 before bb0[2]:PostOperands↓'?19 -> (*(*_1).0).0↓'?17
+        // PCG: bb0[2] post_main: borrow: (*(*_1).0).0 = &mut  *y
         // PCG: bb0[2] post_main: (*_1).0↓'?17 FUTURE -> (*_1)↓'?17 FUTURE
     };
     f(y);
