@@ -28,16 +28,16 @@ use crate::{
     },
 };
 
-/// The lifetime projections of the parts of a value flowing into one lifetime
-/// projection of the value, e.g. `{a|'a, b|'a} -> x|'a` for
-/// `x = S { f: a, g: b }`. A single edge stands for all parts, so that the
-/// value's projection is created and removed in one step.
+/// Hyperedge from all source lifetime projections flowing into a single target
+/// lifetime projection (e.g. `{a|'a, b|'a} -> x|'a` for `x = S { f: a, g: b }`).
+/// Grouping all sources into one edge ensures the target projection is created
+/// and removed in a single step.
 ///
-/// Introduced in two cases:
-/// 1. Assigning an aggregate (e.g. `x = Aggregate(a, b)`): the (labelled)
-///    operands flow into the lifetime projections of `x` they outlive.
-/// 2. Collapsing an owned place: the (labelled) lifetime projections of the
-///    places it was expanded into flow into the place's projection.
+/// Created in two cases:
+/// 1. Aggregate assignment (`x = Aggregate(a, b)`): operand projections flow
+///    into each projection of `x` they outlive.
+/// 2. Collapsing an owned place: the expanded fields' projections flow back
+///    into the collapsed place's projection.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     sources: Vec<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>>,
