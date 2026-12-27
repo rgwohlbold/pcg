@@ -31,16 +31,16 @@ use crate::{
     },
 };
 
-/// The lifetime projections of the parts of a value flowing into one lifetime
-/// projection of the value, e.g. `{a|'a, b|'a} -> x|'a` for
-/// `x = S { f: a, g: b }`. A single edge stands for all parts, so that the
-/// value's projection is created and removed in one step.
+/// Hyperedge from all source lifetime projections flowing into a single target
+/// lifetime projection (e.g. `{a|'a, b|'a} -> x|'a` for `x = S { f: a, g: b }`).
+/// Grouping all sources into one edge ensures the target projection is created
+/// and removed in a single step.
 ///
-/// Introduced in two cases:
-/// 1. Assigning an aggregate (e.g. `x = Aggregate(a, b)`): the (labelled)
-///    operands flow into the lifetime projections of `x` they outlive.
-/// 2. Collapsing an owned place: the (labelled) lifetime projections of the
-///    places it was expanded into flow into the place's projection.
+/// Created in two cases:
+/// 1. Aggregate assignment (`x = Aggregate(a, b)`): operand projections flow
+///    into each projection of `x` they outlive.
+/// 2. Collapsing an owned place: the expanded fields' projections flow back
+///    into the collapsed place's projection.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     sources: Vec<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>>,
@@ -51,7 +51,7 @@ pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     /// For an assigned enum value (case 1), the variant it was assigned, whose
     /// fields the operand indices refer to.
     variant: Option<VariantIdx>,
-    pub(crate) target: LocalLifetimeProjection<'tcx, P>,
+    target: LocalLifetimeProjection<'tcx, P>,
 }
 
 impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
@@ -72,7 +72,6 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
         }
     }
 
-    /// The lifetime projections of the parts.
     pub fn sources(&self) -> &[LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>] {
         &self.sources
     }
@@ -100,7 +99,6 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
         self.variant
     }
 
-    /// The lifetime projection of the value.
     pub fn target(&self) -> LocalLifetimeProjection<'tcx, P> {
         self.target
     }
@@ -156,9 +154,6 @@ impl<'tcx> AggregateEdge<'tcx> {
         Ok(Some(borrow.reassigned(reference, holder)))
     }
 }
-
-const EDGE_TYPE: BorrowPcgEdgeType = BorrowPcgEdgeType::Aggregate;
-
 impl<'tcx, Ctxt: Copy + DebugCtxt, P: PcgPlace<'tcx, Ctxt>> LabelEdgePlaces<'tcx, Ctxt, P>
     for AggregateEdge<'tcx, P>
 where
@@ -175,7 +170,7 @@ where
             self.sources.iter_mut(),
             predicate,
             labeller,
-            LabelNodeContext::new(SourceOrTarget::Source, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Source, BorrowPcgEdgeType::Aggregate),
             ctxt,
         )
     }
@@ -190,7 +185,7 @@ where
             vec![&mut self.target],
             predicate,
             labeller,
-            LabelNodeContext::new(SourceOrTarget::Target, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Aggregate),
             ctxt,
         )
     }
@@ -209,29 +204,37 @@ where
         label: Option<LifetimeProjectionLabel>,
         ctxt: Ctxt,
     ) -> LabelLifetimeProjectionResult {
-        let source_context = LabelNodeContext::new(SourceOrTarget::Source, EDGE_TYPE);
-        let matching_sources = self
-            .sources
-            .iter()
-            .map(|source| {
-                predicate.applies_to(PcgNode::LifetimeProjection(*source), source_context)
-            })
-            .collect::<Vec<_>>();
+        let source_context =
+            LabelNodeContext::new(SourceOrTarget::Source, BorrowPcgEdgeType::Aggregate);
         let target_matches = predicate.applies_to(
             PcgNode::LifetimeProjection(self.target.rebase()),
-            LabelNodeContext::new(SourceOrTarget::Target, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Aggregate),
         );
-        if target_matches && matching_sources.iter().any(|&matches| matches) {
-            return LabelLifetimeProjectionResult::ShouldCollapse;
-        }
         let mut changed = LabelLifetimeProjectionResult::Unchanged;
-        for (source, matches) in self.sources.iter_mut().zip(matching_sources) {
-            if matches {
+        for source in &mut self.sources {
+            if predicate.applies_to(PcgNode::LifetimeProjection(*source), source_context) {
                 changed |= source.label_lifetime_projection(label);
             }
         }
         if target_matches {
             changed |= self.target.label_lifetime_projection(label);
+        }
+        let target = self.target.rebase();
+        let prev_len = self.sources.len();
+        let mut idx = 0;
+        while idx < self.sources.len() {
+            if self.sources[idx] == target {
+                self.sources.remove(idx);
+                self.operand_indices.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        if self.sources.is_empty() {
+            return LabelLifetimeProjectionResult::ShouldCollapse;
+        }
+        if self.sources.len() != prev_len {
+            changed = LabelLifetimeProjectionResult::Changed;
         }
         self.assert_validity(ctxt);
         changed
