@@ -202,16 +202,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         let source_region = source_proj.region(ctxt.ctxt());
-        let mut first_outlived = None;
-        let mut same_region = None;
         for target_proj in target.lifetime_projections(self.ctxt) {
             let target_region = target_proj.region(ctxt.ctxt());
             if self.outlives_generalized(source_region, target_region) {
-                first_outlived.get_or_insert(target_proj);
-                if same_region.is_none() && self.outlives_generalized(target_region, source_region)
-                {
-                    same_region = Some(target_proj);
-                }
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
@@ -229,9 +222,36 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 )?;
             }
         }
-        if let PlaceOrConst::Place(base) = source_proj.base
-            && let Some(target_proj) = same_region.or(first_outlived)
-        {
+        self.redirect_future_edges_into(source_proj, target)
+    }
+
+    /// Moves the future edges of `source_proj`, which flows into `target`, to
+    /// the lifetime projection of `target` whose region equals the source's,
+    /// or else to the first one whose region the source's outlives (see
+    /// [`Self::connect_outliving_projections`]).
+    fn redirect_future_edges_into(
+        &mut self,
+        source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
+        target: Place<'tcx>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        let PlaceOrConst::Place(base) = source_proj.base else {
+            return Ok(());
+        };
+        let source_region = source_proj.region(ctxt.ctxt());
+        let mut first_outlived = None;
+        let mut same_region = None;
+        for target_proj in target.lifetime_projections(self.ctxt) {
+            let target_region = target_proj.region(ctxt.ctxt());
+            if self.outlives_generalized(source_region, target_region) {
+                first_outlived.get_or_insert(target_proj);
+                if same_region.is_none() && self.outlives_generalized(target_region, source_region)
+                {
+                    same_region = Some(target_proj);
+                }
+            }
+        }
+        if let Some(target_proj) = same_region.or(first_outlived) {
             self.place_obtainer().redirect_source_of_future_edges(
                 source_proj.with_base(base),
                 target_proj.into(),
@@ -274,16 +294,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                     .into(),
                 )?;
             }
-            for source_proj in sources {
-                if let PlaceOrConst::Place(base) = source_proj.base {
-                    let local_source_proj = source_proj.with_base(base);
-                    self.place_obtainer().redirect_source_of_future_edges(
-                        local_source_proj,
-                        target_proj.into(),
-                        ctxt,
-                    )?;
-                }
-            }
+        }
+        for source_proj in sources {
+            self.redirect_future_edges_into(*source_proj, target)?;
         }
         Ok(())
     }
