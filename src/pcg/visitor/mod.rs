@@ -260,10 +260,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         Ok(())
     }
 
-    /// As [`Self::connect_outliving_projections`] for the lifetime projections
-    /// of the parts of an aggregate assigned to `target`, with one
-    /// [`AggregateEdge`] per lifetime projection of `target` from all
-    /// projections in `sources` that outlive it.
+    /// Connects aggregate operand projections `sources` to `target`: adds one
+    /// [`AggregateEdge`] per lifetime projection of `target` from the sources
+    /// that outlive it, and redirects each source's future edges into `target`.
     fn connect_aggregate(
         &mut self,
         sources: &[LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>],
