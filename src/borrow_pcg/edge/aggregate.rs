@@ -116,28 +116,27 @@ where
         ctxt: Ctxt,
     ) -> LabelLifetimeProjectionResult {
         let source_context = LabelNodeContext::new(SourceOrTarget::Source, EDGE_TYPE);
-        let matching_sources = self
-            .sources
-            .iter()
-            .map(|source| {
-                predicate.applies_to(PcgNode::LifetimeProjection(*source), source_context)
-            })
-            .collect::<Vec<_>>();
         let target_matches = predicate.applies_to(
             PcgNode::LifetimeProjection(self.target.rebase()),
             LabelNodeContext::new(SourceOrTarget::Target, EDGE_TYPE),
         );
-        if target_matches && matching_sources.iter().any(|&matches| matches) {
-            return LabelLifetimeProjectionResult::ShouldCollapse;
-        }
         let mut changed = LabelLifetimeProjectionResult::Unchanged;
-        for (source, matches) in self.sources.iter_mut().zip(matching_sources) {
-            if matches {
+        for source in &mut self.sources {
+            if predicate.applies_to(PcgNode::LifetimeProjection(*source), source_context) {
                 changed |= source.label_lifetime_projection(label);
             }
         }
         if target_matches {
             changed |= self.target.label_lifetime_projection(label);
+        }
+        let target = self.target.rebase();
+        let prev_len = self.sources.len();
+        self.sources.retain(|source| *source != target);
+        if self.sources.is_empty() {
+            return LabelLifetimeProjectionResult::ShouldCollapse;
+        }
+        if self.sources.len() != prev_len {
+            changed = LabelLifetimeProjectionResult::Changed;
         }
         self.assert_validity(ctxt);
         changed
