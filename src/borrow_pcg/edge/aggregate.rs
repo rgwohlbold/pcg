@@ -41,7 +41,7 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     sources: Vec<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>>,
-    pub(crate) target: LocalLifetimeProjection<'tcx, P>,
+    target: LocalLifetimeProjection<'tcx, P>,
 }
 
 impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
