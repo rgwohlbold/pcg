@@ -16,6 +16,7 @@ use crate::{
         CapabilityKind, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
+    rustc_interface::middle::mir,
     utils::{
         DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place,
         data_structures::{HashMap, HashSet},
@@ -376,10 +377,13 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         // which are kept until the return, where consumers give it back by
         // unblocking the caller's remote nodes: those a remote node depends
         // on and from which a future node whose place has ended (is old or
-        // dead) is reachable. The body no longer makes such a future node
-        // current, so killing them would lose what flows into it. A future
-        // node of a live place becomes current when the place is restored,
-        // which the nodes blocking it must not prevent.
+        // dead) is reachable, if it is a future node of an argument. The body
+        // no longer makes such a future node current, so killing them would
+        // lose what flows into it. A future node of another local, e.g. of a
+        // call's result that was moved out of, reaches the caller only
+        // through an argument's. A future node of a live place becomes
+        // current when the place is restored, which the nodes blocking it
+        // must not prevent.
         let owed = {
             let fg = self.pcg.borrow.graph.frozen_graph();
             let reach = |start: PcgNode<'tcx>| {
@@ -398,12 +402,13 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 reached
             };
             let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
+            let mut remote_locals: HashSet<mir::Local> = HashSet::default();
             for node in fg.nodes(ctxt).iter() {
-                if node.try_into_lifetime_projection().is_ok_and(|rp| {
-                    rp.base()
-                        .maybe_remote_current_place()
-                        .is_some_and(MaybeRemoteCurrentPlace::is_remote)
-                }) {
+                if let Ok(rp) = node.try_into_lifetime_projection()
+                    && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
+                        rp.base().maybe_remote_current_place()
+                {
+                    remote_locals.insert(remote.local);
                     depended_on.extend(reach(*node));
                 }
             }
@@ -413,6 +418,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 .filter(|node| match node.as_local_node() {
                     Some(local @ PcgNode::LifetimeProjection(rp)) => {
                         rp.is_future()
+                            && remote_locals.contains(&rp.base().local())
                             && (rp.base().is_old() || ctxt.bc().is_dead(local.into(), location))
                     }
                     _ => false,
