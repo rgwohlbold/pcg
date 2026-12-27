@@ -266,10 +266,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         self.redirect_future_edges_into(source_proj, target)
     }
 
-    /// Moves the future edges of `source_proj`, which flows into `target`, to
-    /// the lifetime projection of `target` whose region equals the source's,
-    /// or else to the first one whose region the source's outlives (see
-    /// [`Self::connect_outliving_projections`]).
+    /// Redirects `source_proj`'s future edges to a lifetime projection of
+    /// `target`: prefers the projection with the same region, falling back to
+    /// the first one that `source_proj` outlives.
     fn redirect_future_edges_into(
         &mut self,
         source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
@@ -302,12 +301,11 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         Ok(())
     }
 
-    /// As [`Self::connect_outliving_projections`] for the lifetime projections
-    /// of the parts of an aggregate assigned to `target`, with one
-    /// [`AggregateEdge`] per lifetime projection of `target` from all
-    /// projections in `sources` that outlive it.
-    /// Each source comes with the index of the aggregate's operand it is a
-    /// lifetime projection of; for an enum, `variant` is the assigned variant.
+    /// Connects aggregate operand projections `sources` (each paired with its
+    /// operand index) to `target`: adds one [`AggregateEdge`] per lifetime
+    /// projection of `target` from the sources that outlive it (recording
+    /// `variant` for enums), and redirects each source's future edges into
+    /// `target`.
     fn connect_aggregate(
         &mut self,
         sources: &[(
