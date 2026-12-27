@@ -433,7 +433,16 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             // A back edge removes the views that the iteration added and the
             // loop head does not have, before replaying the head's expansions.
             if ctxt.bc_ctxt().is_back_edge(self_block, other_block) {
-                for edge in slf.extra_lifetime_projection_views(target.borrow.graph(), ctxt) {
+                for edge in slf.extra_lifetime_projection_views(
+                    |kind| {
+                        !target
+                            .borrow
+                            .graph()
+                            .edges()
+                            .any(|other| other.kind() == kind)
+                    },
+                    ctxt,
+                ) {
                     actions.push(
                         BorrowPcgAction::remove_edge(
                             edge.clone(),
@@ -459,6 +468,28 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             actions.extend(PcgActions::new(
                 applied.actions.into_iter().map(|a| a.action).collect(),
             ));
+            // The views that the join removed because another path to it
+            // cannot have them.
+            for edge in slf.extra_lifetime_projection_views(
+                |kind| {
+                    !target
+                        .borrow
+                        .graph()
+                        .edges()
+                        .any(|other| other.kind() == kind)
+                },
+                ctxt,
+            ) {
+                slf.borrow.graph.remove(edge.kind());
+                actions.push(
+                    BorrowPcgAction::remove_edge(
+                        edge.clone(),
+                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return),
+                        "bridge: a view that another path to the join cannot have",
+                    )
+                    .into(),
+                );
+            }
             for kind in slf.missing_lifetime_projection_views(target.borrow.graph(), ctxt) {
                 actions.push(
                     BorrowPcgAction::add_edge(
@@ -473,13 +504,13 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
     }
 
     /// The views in `self` (see `missing_lifetime_projection_views`) that
-    /// `graph` lacks and `self` can remove: those whose parts are not
+    /// satisfy `lacks` and `self` can remove: those whose parts are not
     /// blocked, i.e. not lent, apart from by views removed before them. A
     /// view through an enum's variant is a view into the variant whose part
     /// is expanded by another view, so the views are removed innermost first.
     pub(crate) fn extra_lifetime_projection_views(
         &self,
-        graph: &BorrowsGraph<'tcx>,
+        lacks: impl Fn(&BorrowPcgEdgeKind<'tcx>) -> bool,
         ctxt: impl DataflowCtxt<'a, 'tcx>,
     ) -> Vec<BorrowPcgEdge<'tcx>> {
         let own = self.borrow.graph();
@@ -502,7 +533,7 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                         .as_current_place()
                         .is_some_and(|place| place.as_owned_place(ctxt).is_some())
                     && expansion.expansion().iter().all(current)
-                    && !graph.edges().any(|other| other.kind() == edge.kind())
+                    && lacks(edge.kind())
             })
             .collect::<Vec<_>>();
         let mut removed: Vec<BorrowPcgEdgeKind<'tcx>> = Vec::new();
@@ -659,8 +690,10 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
     /// that `self` lacks and can add: those of a current lifetime projection
     /// into the current ones of the place's expansion, which reading through
     /// the place creates and keeps after the place is collapsed, where the
-    /// lifetime projection is not blocked in `self`. A join adds them to the
-    /// predecessors that lack them, on the edges from those (see `bridge`):
+    /// lifetime projection is not blocked in `self` and none of its nodes has
+    /// a future node there (their current versions can then have no edges).
+    /// A join adds them to the predecessors that lack them, on the edges
+    /// from those (see `bridge`):
     /// a view that some paths to the join have is then on every path, rather
     /// than on some paths only, where adding it again after the join would
     /// expand it twice on the paths that have it.
@@ -669,6 +702,21 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
         graph: &BorrowsGraph<'tcx>,
         ctxt: impl DataflowCtxt<'a, 'tcx>,
     ) -> Vec<BorrowPcgEdgeKind<'tcx>> {
+        self.lacked_lifetime_projection_views(graph, ctxt)
+            .into_iter()
+            .filter_map(|(kind, can_add)| can_add.then_some(kind))
+            .collect()
+    }
+
+    /// The views in `graph` that `self` lacks, each with whether `self` can
+    /// add it (see `missing_lifetime_projection_views`). If some predecessor
+    /// of a join cannot add a view, the join removes it from the others
+    /// instead, so that the view is on no path rather than on some.
+    pub(crate) fn lacked_lifetime_projection_views(
+        &self,
+        graph: &BorrowsGraph<'tcx>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Vec<(BorrowPcgEdgeKind<'tcx>, bool)> {
         let own = self.borrow.graph();
         graph
             .edges()
@@ -691,11 +739,14 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                         .is_none()
                     || !expansion.expansion().iter().all(current)
                     || own.edges().any(|own_edge| own_edge.kind() == edge.kind())
-                    || own.edges_blocking(base.into(), ctxt).next().is_some()
                 {
                     return None;
                 }
-                Some(edge.kind().clone())
+                let can_add = own.edges_blocking(base.into(), ctxt).next().is_none()
+                    && !std::iter::once(base)
+                        .chain(expansion.expansion().iter().copied())
+                        .any(|node| own.contains(node.with_placeholder_label(ctxt), ctxt));
+                Some((edge.kind().clone(), can_add))
             })
             .collect()
     }

@@ -37,9 +37,10 @@ struct W<'a> {
 }
 
 fn written(w: W<'_>, c: bool) {
-    // Removing the expansion of `w`'s lifetime projection hands the loans of
-    // `w.f` back, so `w.f` is weakened instead of being packed back into `w`.
-    // PCG: bb1[1] pre_operands: Weaken w.f from E to W
+    // What the caller is still owed stays in the graph until the return, so
+    // the loans of `w.f` are not handed back here and `w.f` is packed back
+    // into `w` with E, without an aggregate claiming that `w` holds them.
+    // PCG: bb1[1] pre_operands: Restore capability E to w.f
     // ~PCG: bb1[1] pre_operands: aggregate
     if c {
         *w.f = 1;
