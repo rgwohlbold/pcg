@@ -299,14 +299,6 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                             .remove_partial_lifetime_projection_expansion(rp.into(), guide, ctxt)?,
                         _ => None,
                     };
-                    if !capability.is_exclusive() {
-                        self.remove_unchanged_lifetime_projection_expansion(
-                            rp.into(),
-                            pe.guide(),
-                            ctxt,
-                        )?;
-                        continue;
-                    }
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
                         .expansion_places(&pe.expansion, ctxt)
                         .unwrap()
@@ -328,6 +320,9 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     // `rp` holding the rest flow into: the collapse makes it
                     // the current version. The parts' places end here, so
                     // their nodes are labelled first, as for an aggregate.
+                    // This holds for a collapse to read capability as well:
+                    // a place that had only read capability, e.g. at a loop
+                    // head, is expanded with exclusive capability for a write.
                     let future: LocalLifetimeProjection<'tcx> = rp.with_placeholder_label(ctxt);
                     if self.borrows_state().graph.contains(future, ctxt.bc_ctxt()) {
                         for node in &rp_expansion {
@@ -352,6 +347,10 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                             )
                             .into(),
                         )?;
+                        continue;
+                    }
+                    if !capability.is_exclusive() {
+                        self.remove_unchanged_lifetime_projection_expansion(rp, pe.guide(), ctxt)?;
                         continue;
                     }
                     // Otherwise `rp` was not labelled by the expansion. A
