@@ -597,8 +597,14 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
             .defined_fn_call
             .function_data
             .identity_fn_sig(ctxt.tcx());
-        let region_map =
-            Self::build_region_map(&call.call_arg_tys, call.call_result_ty, &normalized);
+        // The call-site types are normalized like the signature, e.g. an
+        // associated type of a revealed opaque type to the type it is.
+        let call_tys = (call.call_arg_tys.clone(), call.call_result_ty);
+        let (call_arg_tys, call_result_ty) = call
+            .defined_fn_call
+            .normalize(call_tys.clone(), ctxt)
+            .unwrap_or(call_tys);
+        let region_map = Self::build_region_map(&call_arg_tys, call_result_ty, &normalized);
         let norm_to_generalized_map = Self::build_norm_to_generalized_map(&normalized, &identity);
         Ok(Self {
             call,
@@ -1143,13 +1149,26 @@ impl<'tcx> DefinedFnCall<'tcx> {
     where
         'tcx: 'a,
     {
+        let subst_sig = self.function_data.fn_sig(ctxt.tcx(), self.caller_substs);
+        self.normalize(subst_sig, ctxt).unwrap()
+    }
+
+    /// Normalizes `value` in the caller's typing environment, like
+    /// [`Self::normalized_sig`].
+    pub(crate) fn normalize<'a, T: ty::TypeFoldable<ty::TyCtxt<'tcx>>>(
+        &self,
+        value: T,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<T, ()>
+    where
+        'tcx: 'a,
+    {
         let caller_typing_env = ty::TypingEnv::post_analysis(ctxt.tcx(), self.caller_def_id)
             .with_post_analysis_normalized(ctxt.tcx());
         let (infcx, param_env) = ctxt
             .tcx()
             .infer_ctxt()
             .build_with_typing_env(caller_typing_env);
-        let subst_sig = self.function_data.fn_sig(ctxt.tcx(), self.caller_substs);
         // Pre-populate the inference context with region variables so that
         // their indices align with the borrow checker's `RegionVid`s.
         // Without this, `deeply_normalize` panics when it encounters region
@@ -1158,7 +1177,7 @@ impl<'tcx> DefinedFnCall<'tcx> {
         for _ in ctxt.bc_ctxt().borrow_checker().iter_region_vids() {
             infcx.next_region_var(RegionVariableOrigin::Misc(DUMMY_SP));
         }
-        deeply_normalize(&infcx, param_env, subst_sig).unwrap()
+        deeply_normalize(&infcx, param_env, value).map_err(|_| ())
     }
 }
 
