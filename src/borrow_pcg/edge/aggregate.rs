@@ -61,8 +61,6 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
     }
 }
 
-const EDGE_TYPE: BorrowPcgEdgeType = BorrowPcgEdgeType::Aggregate;
-
 impl<'tcx, Ctxt: Copy + DebugCtxt, P: PcgPlace<'tcx, Ctxt>> LabelEdgePlaces<'tcx, Ctxt, P>
     for AggregateEdge<'tcx, P>
 where
@@ -79,7 +77,7 @@ where
             self.sources.iter_mut(),
             predicate,
             labeller,
-            LabelNodeContext::new(SourceOrTarget::Source, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Source, BorrowPcgEdgeType::Aggregate),
             ctxt,
         )
     }
@@ -94,7 +92,7 @@ where
             vec![&mut self.target],
             predicate,
             labeller,
-            LabelNodeContext::new(SourceOrTarget::Target, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Aggregate),
             ctxt,
         )
     }
@@ -113,10 +111,11 @@ where
         label: Option<LifetimeProjectionLabel>,
         ctxt: Ctxt,
     ) -> LabelLifetimeProjectionResult {
-        let source_context = LabelNodeContext::new(SourceOrTarget::Source, EDGE_TYPE);
+        let source_context =
+            LabelNodeContext::new(SourceOrTarget::Source, BorrowPcgEdgeType::Aggregate);
         let target_matches = predicate.applies_to(
             PcgNode::LifetimeProjection(self.target.rebase()),
-            LabelNodeContext::new(SourceOrTarget::Target, EDGE_TYPE),
+            LabelNodeContext::new(SourceOrTarget::Target, BorrowPcgEdgeType::Aggregate),
         );
         let mut changed = LabelLifetimeProjectionResult::Unchanged;
         for source in &mut self.sources {
