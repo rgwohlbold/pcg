@@ -128,9 +128,14 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 }
             })
             .collect::<HashSet<_>>();
+        // A place behind a reference has a capability only while it is a
+        // node of the borrow graph. Once only its future node is left, e.g.
+        // when a loop abstraction that blocked it is removed, it stays future.
+        let borrow_places = self.pcg.borrow.graph.places(self.ctxt.bc_ctxt());
         let mut restored = false;
         for place in leaf_future_node_places {
-            if self.pcg.is_expansion_leaf(place, self.ctxt)
+            if (place.as_owned_place(self.ctxt).is_some() || borrow_places.contains(&place))
+                && self.pcg.is_expansion_leaf(place, self.ctxt)
                 && !self
                     .ctxt
                     .bc()
