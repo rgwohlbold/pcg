@@ -420,11 +420,21 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                 };
             }
-            // While the place is blocked, e.g. borrowed, its future node stays:
-            // unblocking the place makes it current.
+            // While the place is lent, e.g. borrowed, its future node stays:
+            // unblocking the place makes it current. Its own expansion or
+            // dereference does not lend it, and the dead projections of an
+            // expanded place are killed before the place is packed.
             if let PcgNode::LifetimeProjection(rp) = p
                 && rp.is_future()
-                && fg.has_edge_blocking(place.into(), ctxt)
+                && fg
+                    .get_edges_blocking(place.into(), ctxt.bc_ctxt())
+                    .into_iter()
+                    .any(|e| {
+                        !matches!(
+                            e.kind,
+                            BorrowPcgEdgeKind::Deref(_) | BorrowPcgEdgeKind::BorrowPcgExpansion(_)
+                        )
+                    })
             {
                 return ShouldKillNode::No;
             }
