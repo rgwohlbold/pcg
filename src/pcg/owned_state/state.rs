@@ -563,7 +563,6 @@ fn expand_leaf<'a, 'tcx: 'a, Ctxt: HasCompilerCtxt<'a, 'tcx>>(
             (!fields.is_empty()).then_some(PlaceExpansion::Fields(fields))
         }
         ProjectionElem::Deref => Some(PlaceExpansion::Deref(leaf())),
-        // An enum is expanded into the variant the place projects to.
         ProjectionElem::Downcast(name, variant) => Some(PlaceExpansion::Guided(
             RepackGuide::Downcast(name, variant, leaf()),
         )),
