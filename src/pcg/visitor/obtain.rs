@@ -713,8 +713,8 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             },
         };
         // An action that changed nothing (e.g. adding an edge that is already
-        // in the graph) is not recorded: consumers treat each recorded action
-        // as a state transition.
+        // in the graph) is not recorded: consumers may treat recorded actions
+        // as state transitions.
         if !result.changed {
             return Ok(());
         }
