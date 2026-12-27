@@ -10,19 +10,16 @@ fn borrow_second<'a, 'b>(p: &(&'a mut i32, &'b i32)) -> &'b i32 {
     p.1
 }
 
-fn keep_place_while_aggregate_targets_it(mut x: i32, y: i32, c: bool) -> i32 {
+fn keep_place_while_aggregate_targets_it(mut x: i32, y: i32) -> i32 {
     let p = (&mut x, &y);
     let r = borrow_second(&p);
-    if c {
-        let _ = p;
-    } else {
-        // `p`'s first lifetime expires here, but an aggregate edge still
-        // targets `p`'s second lifetime (kept alive by `r`), so `p` must stay
-        // `E` until that aggregate edge is removed.
-        // PCG: bb3[0] pre_operands: p: E
-        // ~PCG: bb3[0] pre_operands: Weaken p from E to W
-        x += 1;
-    }
+    // `p`'s first lifetime expires after `let _ = p`, while an aggregate edge
+    // still targets its second lifetime (kept alive by `r`), so `p` stays `E`
+    // until the second aggregate edge is removed at `bb1[5]`.
+    // PCG: bb1[4] pre_operands: p: E
+    // ~PCG: bb1[4] pre_operands: Weaken p from E to W
+    // PCG: bb1[5] pre_operands: Weaken p from E to W
+    let _ = p;
     *r
 }
 
