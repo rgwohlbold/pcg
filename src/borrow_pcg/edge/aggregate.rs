@@ -52,12 +52,10 @@ impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
         Self { sources, target }
     }
 
-    /// The lifetime projections of the parts.
     pub fn sources(&self) -> &[LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>] {
         &self.sources
     }
 
-    /// The lifetime projection of the value.
     pub fn target(&self) -> LocalLifetimeProjection<'tcx, P> {
         self.target
     }
