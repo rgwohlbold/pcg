@@ -429,6 +429,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if matches!(edge, BorrowPcgEdgeKind::Deref(_)) {
             return HashSet::default();
         }
+        // A future edge gives a place back what its borrowers or its earlier
+        // version hold for it, so removing it leaves the place's loans with
+        // the place.
+        if let BorrowPcgEdgeKind::BorrowFlow(flow) = edge
+            && flow.future_edge_kind().is_some()
+        {
+            return HashSet::default();
+        }
         edge.blocked_by_nodes(self.ctxt.bc_ctxt())
             .filter_map(|node| {
                 let PcgNode::LifetimeProjection(rp) = node else {
@@ -718,18 +726,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 _ => unreachable!(),
             },
         };
-        // An edge action that changed nothing, e.g. the addition of an edge
-        // that is already in the graph, is not recorded: the consumers of the
-        // actions take each addition or removal of an edge as a change.
-        if let PcgAction::Borrow(borrow_action) = &action
-            && matches!(
-                borrow_action.kind,
-                BorrowPcgActionKind::AddEdge { .. }
-                    | BorrowPcgActionKind::RemoveEdge { .. }
-                    | BorrowPcgActionKind::ReplaceEdge { .. }
-            )
-            && !result.changed
-        {
+        // An action that changed nothing (e.g. adding an edge that is already
+        // in the graph) is not recorded: consumers may treat recorded actions
+        // as state transitions.
+        if !result.changed {
             return Ok(());
         }
         #[cfg(feature = "visualization")]
