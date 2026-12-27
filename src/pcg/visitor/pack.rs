@@ -473,14 +473,33 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     _ => false,
                 })
                 .collect::<HashSet<_>>();
-            depended_on
+            // The pending nodes and those from which one is reachable, found by
+            // one search back from the pending nodes. Every node reachable from
+            // one in `depended_on` is in it, so its edges are all it takes.
+            let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
+            for &node in &depended_on {
+                for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                    for blocking in edge.blocked_by_nodes(ctxt) {
+                        blocks.entry(blocking.into()).or_default().push(node);
+                    }
+                }
+            }
+            let mut reaching = depended_on
                 .iter()
                 .copied()
-                .filter(|node| {
-                    matches!(node, PcgNode::LifetimeProjection(_))
-                        && (pending.contains(node)
-                            || reach(*node).iter().any(|n| pending.contains(n)))
-                })
+                .filter(|node| pending.contains(node))
+                .collect::<HashSet<_>>();
+            let mut todo = reaching.iter().copied().collect::<Vec<_>>();
+            while let Some(node) = todo.pop() {
+                for &blocked in blocks.get(&node).into_iter().flatten() {
+                    if reaching.insert(blocked) {
+                        todo.push(blocked);
+                    }
+                }
+            }
+            reaching
+                .into_iter()
+                .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
                 .collect::<HashSet<_>>()
         };
 
