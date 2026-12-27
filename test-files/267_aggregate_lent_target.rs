@@ -1,23 +1,19 @@
-struct Pair<'a>(&'a mut i32, &'a mut i32);
-
-fn borrow_aggregate_target(mut x: i32, mut y: i32) {
-    let mut p = Pair(&mut x, &mut y);
+fn borrow_aggregate_target(mut x: i32) {
+    let mut p = (&mut x,);
     // Borrowing `p` mutably redirects the aggregate edge into `p`'s `FUTURE`
     // node so loans return from `p`'s post-borrow value.
-    // PCG: bb0[16] post_main: aggregate {_4 before bb0[9]:PostOperands↓'?12, _6 before bb0[9]:PostOperands↓'?14} -> p↓'?11 FUTURE
+    // PCG: bb0[7] post_main: aggregate {_3 before bb0[3]:PostOperands↓'?8} -> p↓'?7 FUTURE
     let q = &mut p;
     *q.0 += 1;
-    let _ = (x, y);
+    let _ = x;
 }
 
-struct Two<'a, 'b>(&'a mut i32, &'b i32);
-
-fn borrow_second<'a, 'b>(p: &Two<'a, 'b>) -> &'b i32 {
+fn borrow_second<'a, 'b>(p: &(&'a mut i32, &'b i32)) -> &'b i32 {
     p.1
 }
 
 fn keep_place_while_aggregate_targets_it(mut x: i32, y: i32, c: bool) -> i32 {
-    let p = Two(&mut x, &y);
+    let p = (&mut x, &y);
     let r = borrow_second(&p);
     if c {
         let _ = p;
