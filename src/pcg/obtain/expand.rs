@@ -605,10 +605,9 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
         self.redirect_source_of_future_edges(origin_rp, future_rp, ctxt)
     }
 
-    /// Makes the aggregate edges into `old_target`, a projection that is
-    /// lent by a mutable borrow, lead into its future node `new_target`: the
-    /// borrower gives the parts' loans back to the projection's next version,
-    /// which gives them back to the parts when the aggregate is removed.
+    /// Redirects `AggregateEdge`s targeting `old_target` to `new_target` (its
+    /// `FUTURE` node) when `old_target` is mutably borrowed, so removing the
+    /// aggregate later returns loans from the post-borrow value.
     fn redirect_target_of_aggregate_edges(
         &mut self,
         old_target: LocalLifetimeProjection<'tcx>,
