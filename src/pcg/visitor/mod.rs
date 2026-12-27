@@ -225,10 +225,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         self.redirect_future_edges_into(source_proj, target)
     }
 
-    /// Moves the future edges of `source_proj`, which flows into `target`, to
-    /// the lifetime projection of `target` whose region equals the source's,
-    /// or else to the first one whose region the source's outlives (see
-    /// [`Self::connect_outliving_projections`]).
+    /// Redirects `source_proj`'s future edges to a lifetime projection of
+    /// `target`: prefers the projection with the same region, falling back to
+    /// the first one that `source_proj` outlives.
     fn redirect_future_edges_into(
         &mut self,
         source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
