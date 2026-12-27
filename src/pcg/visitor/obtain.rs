@@ -426,6 +426,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if matches!(edge, BorrowPcgEdgeKind::Deref(_)) {
             return HashSet::default();
         }
+        // A future edge gives a place back what its borrowers or its earlier
+        // version hold for it, so removing it leaves the place's loans with
+        // the place.
+        if let BorrowPcgEdgeKind::BorrowFlow(flow) = edge
+            && flow.future_edge_kind().is_some()
+        {
+            return HashSet::default();
+        }
         edge.blocked_by_nodes(self.ctxt.bc_ctxt())
             .filter_map(|node| {
                 let PcgNode::LifetimeProjection(rp) = node else {
