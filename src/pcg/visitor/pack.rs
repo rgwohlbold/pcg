@@ -715,15 +715,34 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         // must not prevent.
         let owed = {
             let fg = self.pcg.borrow.graph.frozen_graph();
+            // The nodes `node` flows into through `edge`. A call's post-state
+            // also flows into its current version: once the argument dies,
+            // only that version holds what flows on from the call.
+            let flows_into = |edge: &BorrowPcgEdgeKind<'tcx>, node: LocalNode<'tcx>| {
+                let mut nodes = vec![PcgNode::from(node)];
+                if let BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(
+                    FunctionCallOrLoop::FunctionCall(_),
+                )) = edge
+                    && let PcgNode::LifetimeProjection(rp) = node
+                    && rp.label().is_some()
+                    && !rp.is_future()
+                {
+                    nodes.push(PcgNode::from(PcgNode::LifetimeProjection(
+                        rp.with_label(None, ctxt),
+                    )));
+                }
+                nodes
+            };
             let reach = |start: PcgNode<'tcx>| {
                 let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
                 let mut todo = vec![start];
                 while let Some(node) = todo.pop() {
                     for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
                         for blocking in edge.blocked_by_nodes(ctxt) {
-                            let blocking: PcgNode<'tcx> = blocking.into();
-                            if reached.insert(blocking) {
-                                todo.push(blocking);
+                            for blocking in flows_into(edge.kind(), blocking) {
+                                if reached.insert(blocking) {
+                                    todo.push(blocking);
+                                }
                             }
                         }
                     }
@@ -782,7 +801,12 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             for &node in &depended_on {
                 for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
                     for blocking in edge.blocked_by_nodes(ctxt) {
-                        blocks.entry(blocking.into()).or_default().push(node);
+                        let mut flows = flows_into(edge.kind(), blocking).into_iter();
+                        let blocking = flows.next().unwrap();
+                        blocks.entry(blocking).or_default().push(node);
+                        for current in flows {
+                            blocks.entry(current).or_default().push(blocking);
+                        }
                     }
                 }
             }
