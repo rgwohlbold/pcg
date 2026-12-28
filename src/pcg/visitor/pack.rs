@@ -551,108 +551,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             true
         };
 
-        // The lifetime projections that hold what the caller is still owed,
-        // which are kept until the return, where consumers give it back by
-        // unblocking the caller's remote nodes: those a remote node depends
-        // on and from which a future node whose place has ended (is old or
-        // dead) is reachable, if it is a future node of an argument. The body
-        // no longer makes such a future node current, so killing them would
-        // lose what flows into it. A future node of another local, e.g. of a
-        // call's result that was moved out of, reaches the caller only
-        // through an argument's. A future node of a live place becomes
-        // current when the place is restored, which the nodes blocking it
-        // must not prevent.
-        let owed = {
-            let fg = self.pcg.borrow.graph.frozen_graph();
-            let reach = |start: PcgNode<'tcx>| {
-                let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
-                let mut todo = vec![start];
-                while let Some(node) = todo.pop() {
-                    for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
-                        for blocking in edge.blocked_by_nodes(ctxt) {
-                            let blocking: PcgNode<'tcx> = blocking.into();
-                            if reached.insert(blocking) {
-                                todo.push(blocking);
-                            }
-                        }
-                    }
-                }
-                reached
-            };
-            // Also the nodes of another argument whose lifetime is behind a
-            // reference, which the caller sees after the return: `*x` after
-            // `*x = y` holds what the caller lent `y`.
-            let arg_count = ctxt.body().arg_count;
-            let visible_to = |remote: mir::Local, node: &PcgNode<'tcx>| {
-                let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
-                    return false;
-                };
-                let local = rp.base().local();
-                local != remote
-                    && rp.base().is_current()
-                    && (1..=arg_count).contains(&local.as_usize())
-                    && behind_reference(
-                        ctxt.body().local_decls[local].ty,
-                        rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt),
-                        ctxt.tcx(),
-                    )
-            };
-            let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
-            let mut remote_locals: HashSet<mir::Local> = HashSet::default();
-            let mut visible: HashSet<PcgNode<'tcx>> = HashSet::default();
-            for node in fg.nodes(ctxt).iter() {
-                if let Ok(rp) = node.try_into_lifetime_projection()
-                    && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
-                        rp.base().maybe_remote_current_place()
-                {
-                    remote_locals.insert(remote.local);
-                    let reached = reach(*node);
-                    visible.extend(reached.iter().filter(|n| visible_to(remote.local, n)));
-                    depended_on.extend(reached);
-                }
-            }
-            let pending = depended_on
-                .iter()
-                .copied()
-                .filter(|node| match node.as_local_node() {
-                    Some(local @ PcgNode::LifetimeProjection(rp)) => {
-                        rp.is_future()
-                            && remote_locals.contains(&rp.base().local())
-                            && (rp.base().is_old() || ctxt.bc().is_dead(local.into(), location))
-                    }
-                    _ => false,
-                })
-                .collect::<HashSet<_>>();
-            let kept = |node: &PcgNode<'tcx>| pending.contains(node) || visible.contains(node);
-            // The kept nodes and those from which one is reachable, found by
-            // one search back from the kept nodes. Every node reachable from
-            // one in `depended_on` is in it, so its edges are all it takes.
-            let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
-            for &node in &depended_on {
-                for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
-                    for blocking in edge.blocked_by_nodes(ctxt) {
-                        blocks.entry(blocking.into()).or_default().push(node);
-                    }
-                }
-            }
-            let mut reaching = depended_on
-                .iter()
-                .copied()
-                .filter(kept)
-                .collect::<HashSet<_>>();
-            let mut todo = reaching.iter().copied().collect::<Vec<_>>();
-            while let Some(node) = todo.pop() {
-                for &blocked in blocks.get(&node).into_iter().flatten() {
-                    if reaching.insert(blocked) {
-                        todo.push(blocked);
-                    }
-                }
-            }
-            reaching
-                .into_iter()
-                .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
-                .collect::<HashSet<_>>()
-        };
+        let owed = self.owed_lifetime_projections();
 
         let should_kill_node = |p: LocalNode<'tcx>, fg: &FrozenGraphRef<'slf, 'tcx>| {
             let place = match p {
@@ -880,6 +779,113 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 Some(RemovalAction::RemoveOtherEdge(edge.to_owned_edge(), reason))
             })
             .collect()
+    }
+}
+
+impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PlaceObtainer<'pcg, 'a, 'tcx, Ctxt> {
+    /// The lifetime projections that hold what the caller is still owed,
+    /// which are kept until the return, where consumers give it back by
+    /// unblocking the caller's remote nodes: those a remote node depends
+    /// on and from which a future node whose place has ended (is old or
+    /// dead) is reachable, if it is a future node of an argument. The body
+    /// no longer makes such a future node current, so killing them would
+    /// lose what flows into it. A future node of another local, e.g. of a
+    /// call's result that was moved out of, reaches the caller only
+    /// through an argument's. A future node of a live place becomes
+    /// current when the place is restored, which the nodes blocking it
+    /// must not prevent.
+    pub(crate) fn owed_lifetime_projections(&self) -> HashSet<PcgNode<'tcx>> {
+        let ctxt = self.ctxt;
+        let location = self.location();
+        let fg = self.pcg.borrow.graph.frozen_graph();
+        let reach = |start: PcgNode<'tcx>| {
+            let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
+            let mut todo = vec![start];
+            while let Some(node) = todo.pop() {
+                for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                    for blocking in edge.blocked_by_nodes(ctxt) {
+                        let blocking: PcgNode<'tcx> = blocking.into();
+                        if reached.insert(blocking) {
+                            todo.push(blocking);
+                        }
+                    }
+                }
+            }
+            reached
+        };
+        // Also the nodes of another argument whose lifetime is behind a
+        // reference, which the caller sees after the return: `*x` after
+        // `*x = y` holds what the caller lent `y`.
+        let arg_count = ctxt.body().arg_count;
+        let visible_to = |remote: mir::Local, node: &PcgNode<'tcx>| {
+            let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
+                return false;
+            };
+            let local = rp.base().local();
+            local != remote
+                && rp.base().is_current()
+                && (1..=arg_count).contains(&local.as_usize())
+                && behind_reference(
+                    ctxt.body().local_decls[local].ty,
+                    rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt),
+                    ctxt.tcx(),
+                )
+        };
+        let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
+        let mut remote_locals: HashSet<mir::Local> = HashSet::default();
+        let mut visible: HashSet<PcgNode<'tcx>> = HashSet::default();
+        for node in fg.nodes(ctxt).iter() {
+            if let Ok(rp) = node.try_into_lifetime_projection()
+                && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
+                    rp.base().maybe_remote_current_place()
+            {
+                remote_locals.insert(remote.local);
+                let reached = reach(*node);
+                visible.extend(reached.iter().filter(|n| visible_to(remote.local, n)));
+                depended_on.extend(reached);
+            }
+        }
+        let pending = depended_on
+            .iter()
+            .copied()
+            .filter(|node| match node.as_local_node() {
+                Some(local @ PcgNode::LifetimeProjection(rp)) => {
+                    rp.is_future()
+                        && remote_locals.contains(&rp.base().local())
+                        && (rp.base().is_old() || ctxt.bc().is_dead(local.into(), location))
+                }
+                _ => false,
+            })
+            .collect::<HashSet<_>>();
+        let kept = |node: &PcgNode<'tcx>| pending.contains(node) || visible.contains(node);
+        // The kept nodes and those from which one is reachable, found by
+        // one search back from the kept nodes. Every node reachable from
+        // one in `depended_on` is in it, so its edges are all it takes.
+        let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
+        for &node in &depended_on {
+            for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                for blocking in edge.blocked_by_nodes(ctxt) {
+                    blocks.entry(blocking.into()).or_default().push(node);
+                }
+            }
+        }
+        let mut reaching = depended_on
+            .iter()
+            .copied()
+            .filter(kept)
+            .collect::<HashSet<_>>();
+        let mut todo = reaching.iter().copied().collect::<Vec<_>>();
+        while let Some(node) = todo.pop() {
+            for &blocked in blocks.get(&node).into_iter().flatten() {
+                if reaching.insert(blocked) {
+                    todo.push(blocked);
+                }
+            }
+        }
+        reaching
+            .into_iter()
+            .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
+            .collect::<HashSet<_>>()
     }
 }
 
