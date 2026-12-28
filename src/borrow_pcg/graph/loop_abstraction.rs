@@ -604,6 +604,14 @@ impl<'tcx> BorrowsGraph<'tcx> {
             }
             for blocked_by_node in blocked_by_nodes {
                 for edge in self.edges_blocking(blocked_by_node.into(), ctxt) {
+                    // No execution takes edges under conditions that exclude
+                    // each other, e.g. from different branches of an `if`.
+                    if path
+                        .iter()
+                        .any(|e| e.conditions().excludes(edge.conditions()))
+                    {
+                        continue;
+                    }
                     if path.contains(&edge) {
                         let pc = PlaceCapabilities::default();
                         self.render_debug_graph(
