@@ -1,5 +1,5 @@
-fn borrow_aggregate_target(mut x: i32) {
-    let mut p = (&mut x,);
+fn borrow_aggregate_target(x: i32) {
+    let mut p = (&x,);
     // Borrowing `p` mutably redirects the aggregate edge into `p`'s `FUTURE`
     // node so loans return from `p`'s post-borrow value.
     // PCG: bb0[7] post_main: aggregate {_3 before bb0[3]:PostOperands↓'?5} -> p↓'?4 FUTURE
