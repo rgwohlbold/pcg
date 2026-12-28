@@ -471,17 +471,17 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
                 }
             }
         }
+        let usage_capability = |usage: PlaceUsageType| match usage {
+            PlaceUsageType::Read => CapabilityKind::Read,
+            PlaceUsageType::Write => CapabilityKind::Write,
+            PlaceUsageType::Exclusive => CapabilityKind::Exclusive,
+        };
         let capability_of = |holder: Place<'tcx>, usage: PlaceUsageType| {
-            let usage_capability = match usage {
-                PlaceUsageType::Read => CapabilityKind::Read,
-                PlaceUsageType::Write => CapabilityKind::Write,
-                PlaceUsageType::Exclusive => CapabilityKind::Exclusive,
-            };
             initial_capabilities
                 .get(holder, ctxt)
                 .expect("a holder has a capability at the head")
-                .minimum(usage_capability)
-                .unwrap_or(usage_capability)
+                .minimum(usage_capability(usage))
+                .unwrap_or(usage_capability(usage))
         };
         let mut capabilities: BTreeMap<Place<'tcx>, CapabilityKind> = BTreeMap::new();
         let mut lifetime_projections = BTreeMap::new();
@@ -497,7 +497,10 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
                         .chain(own)
                         .reduce(PlaceUsageType::joined)
                         .unwrap_or(PlaceUsageType::Read);
-                    lifetime_projections.insert(projection, capability_of(holder, usage));
+                    // Not limited by the holder's capability at the head: a
+                    // shared borrow of the holder there can end before a write
+                    // of its referents, as in `let _r = &this; *this.0 = 0;`.
+                    lifetime_projections.insert(projection, usage_capability(usage));
                 }
             } else {
                 let usage = behind
