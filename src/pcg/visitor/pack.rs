@@ -465,9 +465,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 };
             }
             // Keep `place`'s `FUTURE` node alive while another edge (e.g. a
-            // borrow) blocks `place`, so unblocking `place` can turn it into
-            // the current node and return loans upstream. Ignore `place`'s
-            // own deref or expansion: those don't lend `place` out.
+            // borrow) blocks `place`, so when the borrow ends `place`'s future
+            // node becomes current and receives the loans the borrower held for
+            // it. Ignore `place`'s own deref or expansion: those don't lend it.
             if let PcgNode::LifetimeProjection(rp) = p
                 && rp.is_future()
                 && fg
