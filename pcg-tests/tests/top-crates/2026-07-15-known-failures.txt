@@ -12,6 +12,7 @@ petgraph                 collapse: child place has no capability
 icu_normalizer           loop join: no unique delegation edge for a raw pointer place
 bindgen                  loop join: no unique delegation edge for a raw pointer place
 combine                  timeout: PCG takes over 8 minutes
+brotli-decompressor      timeout: PCG takes over 8 minutes
 pyo3                     collapse: joins read and write field capabilities
 syn                      loop join: no unique delegation edge for a raw pointer place
 memchr                   loop join: no unique delegation edge for a raw pointer place
