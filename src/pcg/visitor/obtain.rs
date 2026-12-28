@@ -499,10 +499,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
-    /// Whether the graph still dereferences `place`, reaches it or a place
-    /// it lies in by a dereference (whose removal packs `place` back into the
-    /// reference, e.g. `(*arg).b` into `arg`), or contains the borrow assigned
-    /// to it.
+    /// Whether the borrow graph still needs `place`'s current value: via a
+    /// dereference of (or enclosing) `place`, a borrow assigned to `place`,
+    /// or an `AggregateEdge` targeting a current lifetime projection of `place`.
     fn reference_in_use(&self, place: Place<'tcx>) -> bool {
         let current = MaybeLabelledPlace::Current(place);
         self.pcg
@@ -519,6 +518,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                         )
                 }
                 BorrowPcgEdgeKind::Borrow(borrow) => borrow.assigned_ref == current,
+                BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                    aggregate.target().base() == current && aggregate.target().label().is_none()
+                }
                 _ => false,
             })
     }

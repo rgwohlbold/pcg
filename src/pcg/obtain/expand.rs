@@ -6,6 +6,7 @@ use crate::{
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
         edge::{
+            aggregate::AggregateEdge,
             borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, private::FutureEdgeKind},
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
@@ -602,6 +603,42 @@ pub(crate) trait PlaceExpander<'a, 'tcx: 'a>:
             )?;
         }
         self.redirect_source_of_future_edges(origin_rp, future_rp, ctxt)
+    }
+
+    /// Redirects `AggregateEdge`s targeting `old_target` to `new_target` (its
+    /// `FUTURE` node) when `old_target` is mutably borrowed, so removing the
+    /// aggregate later returns loans from the post-borrow value.
+    fn redirect_target_of_aggregate_edges(
+        &mut self,
+        old_target: LocalLifetimeProjection<'tcx>,
+        new_target: LocalLifetimeProjection<'tcx>,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgError> {
+        let to_replace = self
+            .borrows_graph()
+            .edges_blocked_by(old_target.into(), ctxt.bc_ctxt())
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind else {
+                    return None;
+                };
+                Some((
+                    edge.to_owned_edge(),
+                    BorrowPcgEdge::new(
+                        AggregateEdge::new(aggregate.sources().to_vec(), new_target).into(),
+                        edge.conditions.clone(),
+                    ),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (to_remove, to_insert) in to_replace {
+            self.apply_action(
+                BorrowPcgAction::remove_edge(to_remove, "aggregate bookkeeping").into(),
+            )?;
+            self.apply_action(
+                BorrowPcgAction::add_edge(to_insert, "aggregate bookkeeping").into(),
+            )?;
+        }
+        Ok(())
     }
 
     fn redirect_source_of_future_edges(
