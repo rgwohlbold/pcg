@@ -87,7 +87,6 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
             insert_joining_conditions(&mut new_edges, edge, ctxt);
         }
         self.edges = new_edges;
-        self.relabelled |= changed;
         changed
     }
 
@@ -117,7 +116,6 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
             }
         }
         self.edges = new_edges;
-        self.relabelled |= changed;
         changed
     }
     pub(crate) fn label_place<P: PcgPlace<'tcx, Ctxt>, Ctxt: Copy>(
