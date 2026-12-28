@@ -1,0 +1,14 @@
+struct Pair<'b> {
+    f: &'b mut i32,
+    g: &'b mut i32,
+}
+
+fn set<'a, 'b>(x: &'a mut Pair<'b>) {
+    // Packing `x` after `*x.f = 1` removes the expansion of `*x`'s lifetime
+    // projection once, not a second time under its relabelled name.
+    // PCG: bb0[1] pre_operands: Remove Edge {*x↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6, (*x).g↓'?6}
+    // ~PCG: bb0[1] pre_operands: Remove Edge {*x before bb0[1]:PreOperands↓'?6 before bb0[0]:PreMain} -> {(*x).f↓'?6 before bb0[1]:PreOperands, (*x).g↓'?6 before bb0[1]:PreOperands}
+    *x.f = 1;
+}
+
+fn main() {}
