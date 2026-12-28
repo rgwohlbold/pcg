@@ -5,7 +5,7 @@ pub struct Z<T> {
     a: T,
 }
 
-fn consume<I>(it: &mut I) -> &mut I {
+fn pass<I>(it: I) -> I {
     it
 }
 
@@ -13,8 +13,8 @@ fn take<I>(_it: I) {}
 
 pub fn f<T>(z: Z<T>) -> T {
     let Z { mut a } = z;
-    take(consume(&mut a));
-    // PCG: bb2[3] pre_operands: a: E
+    take(pass(&mut a));
+    // PCG: bb2[2] pre_operands: a: E
     a
 }
 
