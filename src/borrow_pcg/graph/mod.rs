@@ -48,10 +48,6 @@ use crate::coupling::{MaybeCoupledEdgeKind, MaybeCoupledEdges, PcgCoupledEdges};
 #[derive(Clone, Debug)]
 pub struct BorrowsGraph<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC = ValidityConditions> {
     pub(crate) edges: HashMap<EdgeKind, VC>,
-    /// Set when an edge is rewritten or replaced, e.g. by labelling a node.
-    /// Only the leaf cleanup reads it, after resetting it; graph equality
-    /// and joins ignore it.
-    pub(crate) relabelled: bool,
     _marker: PhantomData<&'tcx ()>,
 }
 
@@ -59,7 +55,6 @@ impl<EdgeKind, VC> Default for BorrowsGraph<'_, EdgeKind, VC> {
     fn default() -> Self {
         Self {
             edges: HashMap::default(),
-            relabelled: false,
             _marker: PhantomData,
         }
     }
@@ -319,7 +314,6 @@ impl<'tcx> BorrowsGraph<'tcx> {
         );
         BorrowsGraph {
             edges,
-            relabelled: false,
             _marker: PhantomData,
         }
     }

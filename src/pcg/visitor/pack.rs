@@ -164,15 +164,18 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             }
             // A removal can label places, renaming other edges (removing a
             // deref edge labels the dereferenced place), so the leaves are
-            // identified again after a removal that renamed a node, or once an
-            // identified edge is no longer in the graph as it was.
+            // identified again after a removal of deref edges, or once an
+            // identified edge is no longer in the graph as it was. Other
+            // removals do not make an identified edge owed: only a deref
+            // removal makes a place old, and other renamings turn future
+            // nodes current or label them, which only shrinks the owed set.
             for action in edges_to_remove.removal_actions() {
                 if let RemovalAction::RemoveOtherEdge(edge, _) = &action
                     && self.pcg.borrow.graph.edges.get(edge.kind()) != Some(edge.conditions())
                 {
                     break;
                 }
-                self.pcg.borrow.graph.relabelled = false;
+                let is_deref = matches!(action, RemovalAction::RemoveDerefEdgesTo(..));
                 match action {
                     RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
                         self.remove_deref_edges_to(place, edges, &reason)?;
@@ -230,7 +233,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         removed_edges.push(borrow_pcg_edge);
                     }
                 }
-                if self.pcg.borrow.graph.relabelled {
+                if is_deref {
                     break;
                 }
             }
