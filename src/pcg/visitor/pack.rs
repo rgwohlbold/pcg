@@ -464,6 +464,24 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             .into(),
                 };
             }
+            // Keep `place`'s `FUTURE` node alive while another edge (e.g. a
+            // borrow) blocks `place`, so when the borrow ends `place`'s future
+            // node becomes current and receives the loans the borrower held for
+            // it. Ignore `place`'s own deref or expansion: those don't lend it.
+            if let PcgNode::LifetimeProjection(rp) = p
+                && rp.is_future()
+                && fg
+                    .get_edges_blocking(place.into(), ctxt.bc_ctxt())
+                    .into_iter()
+                    .any(|e| {
+                        !matches!(
+                            e.kind,
+                            BorrowPcgEdgeKind::Deref(_) | BorrowPcgEdgeKind::BorrowPcgExpansion(_)
+                        )
+                    })
+            {
+                return ShouldKillNode::No;
+            }
             if ctxt.bc().is_dead(p.into(), location) {
                 return ShouldKillNode::Yes {
                     reason: "Borrow-checker reports node as dead".into(),

@@ -237,6 +237,15 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
     ) -> Result<(), PcgError> {
         if deref.deref_place.is_current()
             && deref.deref_place.lifetime_projections(self.ctxt).is_empty()
+            // Do not unlabel into a current projection if a `FUTURE` placeholder
+            // already exists for it (e.g. from a borrow of the place): `restore_place`
+            // will turn the `FUTURE` node into the current one instead.
+            && !self.pcg.borrow.graph.contains(
+                deref
+                    .blocked_lifetime_projection
+                    .with_placeholder_label(self.ctxt),
+                self.ctxt,
+            )
         {
             self.unlabel_source_lifetime_projections(deref, context)
         } else {
@@ -445,6 +454,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         edge: &BorrowPcgEdgeKind<'tcx>,
     ) -> HashSet<Place<'tcx>> {
         if matches!(edge, BorrowPcgEdgeKind::Deref(_)) {
+            return HashSet::default();
+        }
+        // Removing a `Future` edge means a borrower finished returning loans
+        // to the target place, not that the target's own loans expired; it
+        // must not weaken the target place.
+        if let BorrowPcgEdgeKind::BorrowFlow(flow) = edge
+            && flow.future_edge_kind().is_some()
+        {
             return HashSet::default();
         }
         edge.blocked_by_nodes(self.ctxt.bc_ctxt())
