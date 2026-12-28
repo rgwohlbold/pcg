@@ -48,7 +48,6 @@ once_cell                restored capability is not above the current one
 windows-core             restored capability is not above the current one
 lock_api                 expanded base keeps write capability
 opentelemetry            expanded base keeps write capability
-crossbeam-epoch          deref edge: read base, dereference without capability
 regex-automata           collapse: child place has no capability
 rayon-core               owned state: expected allocated local
 addr2line                local join: expected read capability
