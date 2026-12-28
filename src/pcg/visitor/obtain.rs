@@ -900,12 +900,22 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             // out of its future nodes: what flows into them from its
             // borrowers still flows on, and they stay future on both sides
             // of their future edges. Its other source nodes, such as an
-            // argument's projections after a call, still become current.
+            // argument's projections after a call, still become current,
+            // unless they hold what the caller is still owed, e.g. what the
+            // call stored in `*x` for `_4 = &mut *x`: the call then stays
+            // until the return, where the caller gets it back.
             if obtain_type == ObtainType::ForStorageDead {
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
                         LifetimeProjectionLabel::Future,
                     ))
+                    .not(),
+                );
+                let owed = self.owed_lifetime_projections();
+                predicate.push(
+                    LabelNodePredicate::Or(
+                        owed.into_iter().map(LabelNodePredicate::Equals).collect(),
+                    )
                     .not(),
                 );
             }
