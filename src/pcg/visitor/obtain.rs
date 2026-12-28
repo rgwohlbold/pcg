@@ -892,6 +892,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             tracing::debug!(
                 "labeling and removing capabilities for deref projections of postfix places"
             );
+            // Before the write label below, which can split a node of the
+            // place in two names and so cut the chain to what is owed.
+            let owed = (obtain_type == ObtainType::ForStorageDead)
+                .then(|| self.owed_lifetime_projections());
             self.record_and_apply_action(
                 BorrowPcgAction::label_place_and_update_related_capabilities(
                     place,
@@ -936,7 +940,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                             })
                     })
                 };
-                let owed = self.owed_lifetime_projections();
+                let owed = owed.unwrap();
                 predicate.push(
                     LabelNodePredicate::Or(
                         owed.into_iter()
