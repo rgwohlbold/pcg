@@ -492,20 +492,22 @@ impl<'pcg, 'a: 'pcg, 'tcx> JoinOwnedData<'a, 'pcg, 'tcx, &'pcg mut LocalExpansio
             (CapabilityKind::Read, CapabilityKind::Write) => {
                 self.join_leaf_read_and_write_capabilities(other, place, ctxt)
             }
-            (CapabilityKind::Exclusive, CapabilityKind::Write) => {
-                for (p, c) in other
-                    .capabilities
-                    .capabilities_for_strict_postfixes_of(place)
-                {
-                    self.capabilities.insert(p, c, ctxt);
+            (
+                cap @ (CapabilityKind::Exclusive | CapabilityKind::ShallowExclusive),
+                CapabilityKind::Write,
+            ) => {
+                if cap == CapabilityKind::Exclusive {
+                    for (p, c) in other
+                        .capabilities
+                        .capabilities_for_strict_postfixes_of(place)
+                    {
+                        self.capabilities.insert(p, c, ctxt);
+                    }
                 }
-                Ok(vec![])
-            }
-            (CapabilityKind::ShallowExclusive, CapabilityKind::Write) => {
-                // A reference lent through on this side but moved out on the
-                // other: the joined state can only be Write. Preserve the
-                // predecessor's value with a label before emitting the
-                // weaken; outstanding borrows still refer to that value.
+                // A place still holding its value on this side but weakened or
+                // moved out on the other: the joined state can only be Write.
+                // Preserve the predecessor's value with a label before emitting
+                // the weaken; borrow-graph references may still refer to it.
                 let mut join_obtainer = JoinObtainer {
                     ctxt,
                     data: self,
@@ -522,11 +524,7 @@ impl<'pcg, 'a: 'pcg, 'tcx> JoinOwnedData<'a, 'pcg, 'tcx, &'pcg mut LocalExpansio
                     .capabilities
                     .insert(place, CapabilityKind::Write, ctxt);
                 let mut actions = join_obtainer.actions;
-                actions.push(RepackOp::weaken(
-                    place,
-                    CapabilityKind::ShallowExclusive,
-                    CapabilityKind::Write,
-                ));
+                actions.push(RepackOp::weaken(place, cap, CapabilityKind::Write));
                 Ok(actions)
             }
             (
