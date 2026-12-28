@@ -746,7 +746,8 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 // whose borrows have ended here, or that holds another
                 // variant, has nothing to view.
                 let readable = base.base().as_current_place().is_some_and(|place| {
-                    self.capability_of(place, ctxt).is_some_and(|c| !c.is_write())
+                    self.capability_of(place, ctxt)
+                        .is_some_and(|c| !c.is_write())
                 });
                 let can_add = readable
                     && own.edges_blocking(base.into(), ctxt).next().is_none()
