@@ -325,6 +325,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                     // This holds for a collapse to read capability as well:
                     // a place that had only read capability, e.g. at a loop
                     // head, is expanded with exclusive capability for a write.
+                    // A collapse to write capability leaves a place without a
+                    // value, e.g. after a move out of a part, so nothing
+                    // makes its future node current.
+                    if capability == CapabilityKind::Write {
+                        self.remove_unchanged_lifetime_projection_expansion(rp, pe.guide(), ctxt)?;
+                        continue;
+                    }
                     let future: LocalLifetimeProjection<'tcx> = rp.with_placeholder_label(ctxt);
                     if self.borrows_state().graph.contains(future, ctxt.bc_ctxt()) {
                         for node in &rp_expansion {
