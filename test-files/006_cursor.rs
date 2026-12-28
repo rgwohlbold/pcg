@@ -14,6 +14,9 @@ fn literal_suffix<'a>(input: Cursor<'a>) -> Cursor<'a> {
         Ok((input, _)) => input,
         Err(Reject) => input,
     }
+    // On the `Err` path the result was only written, so the join adds no
+    // view of its `Ok` variant there.
+    // ~PCG: bb4 -> bb6: Add Edge {_2↓'?8} -> {(_2@Ok)↓'?8} (guide=Downcast(Some("Ok"), 0)) under conditions bb1 -> bb4
 }
 
 fn main() {}
