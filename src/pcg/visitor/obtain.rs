@@ -35,7 +35,7 @@ use crate::{
 };
 use std::cmp::Ordering;
 
-use crate::utils::{Place, SnapshotLocation};
+use crate::utils::{Place, SnapshotLocation, place::PlaceLike};
 
 use super::{PcgError, PcgVisitor};
 impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> {
@@ -913,6 +913,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             tracing::debug!(
                 "labeling and removing capabilities for deref projections of postfix places"
             );
+            // Before the write label below, which can split a node of the
+            // place in two names and so cut the chain to what is owed.
+            let owed = (obtain_type == ObtainType::ForStorageDead)
+                .then(|| self.owed_lifetime_projections());
             self.record_and_apply_action(
                 BorrowPcgAction::label_place_and_update_related_capabilities(
                     place,
@@ -930,12 +934,40 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             // out of its future nodes: what flows into them from its
             // borrowers still flows on, and they stay future on both sides
             // of their future edges. Its other source nodes, such as an
-            // argument's projections after a call, still become current.
+            // argument's projections after a call, still become current,
+            // unless they hold what the caller is still owed and it flows
+            // into an argument's referent, e.g. what the call stored in `*x`
+            // for `_4 = &mut *x`: the call then stays until the return, where
+            // the caller gets it back.
             if obtain_type == ObtainType::ForStorageDead {
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
                         LifetimeProjectionLabel::Future,
                     ))
+                    .not(),
+                );
+                let ctxt = self.ctxt;
+                let fg = self.pcg.borrow.graph.frozen_graph();
+                let into_argument_referent = |node: &PcgNode<'tcx>| {
+                    fg.get_edges_blocking(*node, ctxt.bc_ctxt())
+                        .iter()
+                        .any(|edge| {
+                            edge.blocked_by_nodes(ctxt).any(|n| {
+                                matches!(n, PcgNode::LifetimeProjection(rp)
+                                if rp.base().local().as_usize() <= ctxt.body().arg_count
+                                    && !rp.base().place().is_owned(ctxt))
+                            })
+                        })
+                };
+                let owed = owed.unwrap();
+                predicate.push(
+                    LabelNodePredicate::Or(
+                        owed.iter()
+                            .filter(|node| into_argument_referent(node))
+                            .copied()
+                            .map(LabelNodePredicate::Equals)
+                            .collect(),
+                    )
                     .not(),
                 );
             }
