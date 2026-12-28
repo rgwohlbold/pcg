@@ -949,13 +949,15 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 let ctxt = self.ctxt;
                 let fg = self.pcg.borrow.graph.frozen_graph();
                 let into_argument_referent = |node: &PcgNode<'tcx>| {
-                    fg.get_edges_blocking(*node, ctxt.bc_ctxt()).iter().any(|edge| {
-                        edge.blocked_by_nodes(ctxt).any(|n| {
-                            matches!(n, PcgNode::LifetimeProjection(rp)
+                    fg.get_edges_blocking(*node, ctxt.bc_ctxt())
+                        .iter()
+                        .any(|edge| {
+                            edge.blocked_by_nodes(ctxt).any(|n| {
+                                matches!(n, PcgNode::LifetimeProjection(rp)
                                 if rp.base().local().as_usize() <= ctxt.body().arg_count
                                     && !rp.base().place().is_owned(ctxt))
+                            })
                         })
-                    })
                 };
                 let owed = owed.unwrap();
                 predicate.push(
