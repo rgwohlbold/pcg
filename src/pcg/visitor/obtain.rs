@@ -11,7 +11,7 @@ use crate::{
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
         graph::Conditioned,
-        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
+        region_projection::LifetimeProjectionLabel,
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -312,28 +312,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
-    /// Whether an edge still takes the permissions of the lifetime projection
-    /// `node`: a call's or a loop's edge, or the expansion of a current node or
-    /// of an earlier version that one takes. An earlier version whose
-    /// expansion is removed gets its parts' permissions back only then; else
-    /// they went on with its parts, e.g. to the current version.
-    fn takes_permissions(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
-        self.pcg.borrow.graph().edges().any(|edge| {
-            edge.blocked_by_nodes(self.ctxt)
-                .any(|other| other == PcgNode::LifetimeProjection(node))
-                && match edge.kind() {
-                    BorrowPcgEdgeKind::Abstraction(_) | BorrowPcgEdgeKind::Coupled(_) => true,
-                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => match expansion.base() {
-                        PcgNode::LifetimeProjection(base) => {
-                            base.label().is_none() || self.takes_permissions(base)
-                        }
-                        PcgNode::Place(_) => false,
-                    },
-                    _ => false,
-                }
-        })
-    }
-
     #[tracing::instrument(skip(self, edge))]
     pub(crate) fn remove_edge_and_perform_associated_state_updates(
         &mut self,
@@ -349,20 +327,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
-        let earlier_version = if let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind()
-            && let PcgNode::LifetimeProjection(base) = expansion.base()
-            && (self.takes_permissions(base)
-                || self.pcg.borrow.graph().edges().any(|other| {
-                    other.kind() != edge.kind()
-                        && other
-                            .blocked_nodes(self.ctxt)
-                            .any(|node| node == PcgNode::LifetimeProjection(base.into()))
-                })) {
-            PermissionSemantics::Return
-        } else {
-            PermissionSemantics::Ignore
-        };
-        let semantics = PermissionSemantics::of_removal(edge.kind(), earlier_version);
+        let semantics = PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
         self.record_and_apply_action(
             BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
         )?;
