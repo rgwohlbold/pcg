@@ -429,9 +429,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if matches!(edge, BorrowPcgEdgeKind::Deref(_)) {
             return HashSet::default();
         }
-        // A future edge gives a place back what its borrowers or its earlier
-        // version hold for it, so removing it leaves the place's loans with
-        // the place.
+        // Removing a `Future` edge means a borrower finished returning loans
+        // to the target place, not that the target's own loans expired; it
+        // must not weaken the target place.
         if let BorrowPcgEdgeKind::BorrowFlow(flow) = edge
             && flow.future_edge_kind().is_some()
         {
@@ -503,9 +503,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
     }
 
     /// Whether the borrow graph still needs `place`'s current value: via a
-    /// dereference of (or enclosing) `place`, a borrow assigned to `place`, a
-    /// mutable borrow of `place` (whose removal gives it its value back), or
-    /// an `AggregateEdge` targeting a current lifetime projection of `place`.
+    /// dereference of (or enclosing) `place`, a borrow assigned to `place`,
+    /// a mutable borrow of `place`, or an `AggregateEdge` targeting a current
+    /// lifetime projection of `place`.
     fn reference_in_use(&self, place: Place<'tcx>) -> bool {
         let current = MaybeLabelledPlace::Current(place);
         self.pcg
