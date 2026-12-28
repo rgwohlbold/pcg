@@ -447,9 +447,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if matches!(edge, BorrowPcgEdgeKind::Deref(_)) {
             return HashSet::default();
         }
-        // A future edge gives a place back what its borrowers or its earlier
-        // version hold for it, so removing it leaves the place's loans with
-        // the place.
+        // Removing a `Future` edge means a borrower finished returning loans
+        // to the target place, not that the target's own loans expired; it
+        // must not weaken the target place.
         if let BorrowPcgEdgeKind::BorrowFlow(flow) = edge
             && flow.future_edge_kind().is_some()
         {
