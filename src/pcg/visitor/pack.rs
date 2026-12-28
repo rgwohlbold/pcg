@@ -164,66 +164,74 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             }
             // A removal can label places, renaming other edges (removing a
             // deref edge labels the dereferenced place), so the leaves are
-            // identified again after each removal.
-            let action = edges_to_remove
-                .removal_actions()
-                .into_iter()
-                .next()
-                .unwrap();
-            match action {
-                RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
-                    self.remove_deref_edges_to(place, edges, &reason)?;
+            // identified again after a removal of deref edges, or once an
+            // identified edge is no longer in the graph as it was.
+            for action in edges_to_remove.removal_actions() {
+                if let RemovalAction::RemoveOtherEdge(edge, _) = &action
+                    && self.pcg.borrow.graph.edges.get(edge.kind()) != Some(edge.conditions())
+                {
+                    break;
                 }
-                RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
-                    let mut borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
-                    // An edge through the referent of a reborrow this cleanup
-                    // removed is redirected to the lender before its removal.
-                    if let Some(redirected) =
-                        self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
-                    {
-                        self.record_and_apply_action(
-                            BorrowPcgAction::replace_edge(
-                                borrow_pcg_edge.clone(),
-                                redirected.clone(),
-                                "redirect an edge through an expired reborrow to its lender",
-                            )
-                            .into(),
-                        )?;
-                        borrow_pcg_edge = redirected;
+                let is_deref = matches!(action, RemovalAction::RemoveDerefEdgesTo(..));
+                match action {
+                    RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
+                        self.remove_deref_edges_to(place, edges, &reason)?;
                     }
-                    let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
-                    self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
-                    self.remove_edge_and_perform_associated_state_updates(
-                        &borrow_pcg_edge,
-                        &reason,
-                    )?;
-                    // Added only to state the move, and forgotten again so that
-                    // it cannot form a cycle with an edge kept on another branch.
-                    if let Some(returning) = returning {
-                        self.record_and_apply_action(
-                            BorrowPcgAction::add_edge(
-                                returning.clone(),
-                                "Return the contents of a removed edge's blocking node",
-                            )
-                            .into(),
+                    RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                        let mut borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
+                        // An edge through the referent of a reborrow this cleanup
+                        // removed is redirected to the lender before its removal.
+                        if let Some(redirected) =
+                            self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
+                        {
+                            self.record_and_apply_action(
+                                BorrowPcgAction::replace_edge(
+                                    borrow_pcg_edge.clone(),
+                                    redirected.clone(),
+                                    "redirect an edge through an expired reborrow to its lender",
+                                )
+                                .into(),
+                            )?;
+                            borrow_pcg_edge = redirected;
+                        }
+                        let returning =
+                            self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
+                        self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
+                        self.remove_edge_and_perform_associated_state_updates(
+                            &borrow_pcg_edge,
+                            &reason,
                         )?;
-                        self.record_and_apply_action(
-                            BorrowPcgAction::remove_edge(
-                                returning,
-                                PermissionSemantics::Ignore,
-                                "Returned the contents of a removed edge's blocking node"
-                                    .to_owned(),
-                            )
-                            .into(),
-                        )?;
+                        // Added only to state the move, and forgotten again so that
+                        // it cannot form a cycle with an edge kept on another branch.
+                        if let Some(returning) = returning {
+                            self.record_and_apply_action(
+                                BorrowPcgAction::add_edge(
+                                    returning.clone(),
+                                    "Return the contents of a removed edge's blocking node",
+                                )
+                                .into(),
+                            )?;
+                            self.record_and_apply_action(
+                                BorrowPcgAction::remove_edge(
+                                    returning,
+                                    PermissionSemantics::Ignore,
+                                    "Returned the contents of a removed edge's blocking node"
+                                        .to_owned(),
+                                )
+                                .into(),
+                            )?;
+                        }
+                        if let BorrowPcgEdgeKind::Borrow(borrow) = borrow_pcg_edge.kind()
+                            && borrow.is_mut()
+                            && borrow.holder().is_none()
+                        {
+                            expired.push(borrow.clone());
+                        }
+                        removed_edges.push(borrow_pcg_edge);
                     }
-                    if let BorrowPcgEdgeKind::Borrow(borrow) = borrow_pcg_edge.kind()
-                        && borrow.is_mut()
-                        && borrow.holder().is_none()
-                    {
-                        expired.push(borrow.clone());
-                    }
-                    removed_edges.push(borrow_pcg_edge);
+                }
+                if is_deref {
+                    break;
                 }
             }
             if iteration % 10 == 0 {
