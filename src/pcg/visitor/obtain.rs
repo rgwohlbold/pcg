@@ -712,6 +712,12 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 _ => unreachable!(),
             },
         };
+        // An action that changed nothing (e.g. adding an edge that is already
+        // in the graph) is not recorded: consumers may treat recorded actions
+        // as state transitions.
+        if !result.changed {
+            return Ok(());
+        }
         #[cfg(feature = "visualization")]
         let location = self.location();
         #[cfg(feature = "visualization")]
