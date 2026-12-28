@@ -53,4 +53,23 @@ fn snapshots_from_multiple_predecessors(mut node: BranchNode) {
     x.next = Next::None;
 }
 
+#[derive(Copy, Clone)]
+struct Cursor<'a>(&'a str);
+
+fn parse<'a>(_input: Cursor<'a>) -> Option<Cursor<'a>> {
+    None
+}
+
+fn snapshot_before_exclusive_join_weakening<'a>(input: Cursor<'a>) -> Cursor<'a> {
+    // PCG: bb5[4] post_main: _2: E
+    // PCG: bb5 -> bb6: Weaken(Weaken { place: _2, from: E, to: W, for_storage_dead: false, _marker: PhantomData<&()> })
+    // PCG: bb6[0] pre_operands: _2: W
+    // PCG: bb6[0] pre_operands: {(_2@Some) after bb5↓'?6} -> {(_2@Some).0 after bb5↓'?6} under conditions bb1 -> bb3
+    // ~PCG: bb6[0] pre_operands: {(_2@Some)↓'?6} -> {(_2@Some).0↓'?6} under conditions bb1 -> bb3
+    match parse(input) {
+        Some(c) => c,
+        None => input,
+    }
+}
+
 fn main() {}
