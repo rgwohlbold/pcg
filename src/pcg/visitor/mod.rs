@@ -4,7 +4,10 @@ use crate::{
         GeneralizedLifetime,
         action::LabelPlaceReason,
         borrow_pcg_edge::BorrowPcgEdge,
-        edge::borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+        edge::{
+            aggregate::AggregateEdge,
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+        },
         region_projection::{LifetimeProjection, PcgLifetimeProjectionLike, PlaceOrConst},
     },
     owned_pcg::{ExpandedPlace, RepackExpand},
@@ -199,16 +202,9 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         let source_region = source_proj.region(ctxt.ctxt());
-        let mut first_outlived = None;
-        let mut same_region = None;
         for target_proj in target.lifetime_projections(self.ctxt) {
             let target_region = target_proj.region(ctxt.ctxt());
             if self.outlives_generalized(source_region, target_region) {
-                first_outlived.get_or_insert(target_proj);
-                if same_region.is_none() && self.outlives_generalized(target_region, source_region)
-                {
-                    same_region = Some(target_proj);
-                }
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
@@ -226,14 +222,79 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 )?;
             }
         }
-        if let PlaceOrConst::Place(base) = source_proj.base
-            && let Some(target_proj) = same_region.or(first_outlived)
-        {
+        self.redirect_future_edges_into(source_proj, target)
+    }
+
+    /// Redirects `source_proj`'s future edges to a lifetime projection of
+    /// `target`: prefers the projection with the same region, falling back to
+    /// the first one that `source_proj` outlives.
+    fn redirect_future_edges_into(
+        &mut self,
+        source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
+        target: Place<'tcx>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        let PlaceOrConst::Place(base) = source_proj.base else {
+            return Ok(());
+        };
+        let source_region = source_proj.region(ctxt.ctxt());
+        let mut first_outlived = None;
+        let mut same_region = None;
+        for target_proj in target.lifetime_projections(self.ctxt) {
+            let target_region = target_proj.region(ctxt.ctxt());
+            if self.outlives_generalized(source_region, target_region) {
+                first_outlived.get_or_insert(target_proj);
+                if same_region.is_none() && self.outlives_generalized(target_region, source_region)
+                {
+                    same_region = Some(target_proj);
+                }
+            }
+        }
+        if let Some(target_proj) = same_region.or(first_outlived) {
             self.place_obtainer().redirect_source_of_future_edges(
                 source_proj.with_base(base),
                 target_proj.into(),
                 ctxt,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Connects aggregate operand projections `sources` to `target`: adds one
+    /// [`AggregateEdge`] per lifetime projection of `target` from the sources
+    /// that outlive it, and redirects each source's future edges into `target`.
+    fn connect_aggregate(
+        &mut self,
+        sources: &[LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>],
+        target: Place<'tcx>,
+    ) -> Result<(), PcgError> {
+        let ctxt = self.ctxt;
+        for target_proj in target.lifetime_projections(self.ctxt) {
+            let outliving = sources
+                .iter()
+                .filter(|source_proj| {
+                    self.outlives_generalized(
+                        source_proj.region(ctxt.ctxt()),
+                        target_proj.region(ctxt.ctxt()),
+                    )
+                })
+                .map(|source_proj| source_proj.to_pcg_lifetime_projection())
+                .collect::<Vec<_>>();
+            if !outliving.is_empty() {
+                self.record_and_apply_action(
+                    BorrowPcgAction::add_edge(
+                        BorrowPcgEdge::new(
+                            AggregateEdge::new(outliving, target_proj.into()).into(),
+                            self.pcg.borrow.validity_conditions.clone(),
+                        ),
+                        "connect_aggregate",
+                    )
+                    .into(),
+                )?;
+            }
+        }
+        for source_proj in sources {
+            self.redirect_future_edges_into(*source_proj, target)?;
         }
         Ok(())
     }

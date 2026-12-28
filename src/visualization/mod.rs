@@ -213,6 +213,10 @@ pub(crate) enum GraphEdge<'a> {
         target: NodeId,
         kind: BorrowFlowEdgeKind<'a, String>,
     },
+    Aggregate {
+        source: NodeId,
+        target: NodeId,
+    },
     Coupled {
         sources: Vec<NodeId>,
         targets: Vec<NodeId>,
@@ -245,6 +249,7 @@ impl<'a> GraphEdge<'a> {
                 region
             ),
             Self::BorrowFlow { kind, .. } => kind.to_string(),
+            Self::Aggregate { .. } => "Aggregate".to_owned(),
             Self::Alias { .. }
             | Self::Projection { .. }
             | Self::DerefExpansion { .. }
@@ -274,6 +279,7 @@ impl<'a> GraphEdge<'a> {
             } => (vec![*borrowed_place], vec![*assigned_region_projection]),
             Self::Projection { source, target }
             | Self::BorrowFlow { source, target, .. }
+            | Self::Aggregate { source, target }
             | Self::Delegation { source, target }
             | Self::RawPtrDeref { source, target } => (vec![*source], vec![*target]),
         }
@@ -305,6 +311,7 @@ impl<'a> GraphEdge<'a> {
             | GraphEdge::Alias { .. }
             | GraphEdge::Abstract { .. }
             | GraphEdge::BorrowFlow { .. }
+            | GraphEdge::Aggregate { .. }
             | GraphEdge::Coupled { .. }
             | GraphEdge::Delegation { .. }
             | GraphEdge::RawPtrDeref { .. } => None,
@@ -403,6 +410,14 @@ impl<'a> GraphEdge<'a> {
                     options,
                 }
             }
+            GraphEdge::Aggregate { .. } => DotEdge {
+                id: edge_id,
+                from: source.to_string(),
+                to: target.to_string(),
+                options: EdgeOptions::directed(EdgeDirection::Forward)
+                    .with_label("Aggregate".to_owned())
+                    .with_color("purple".into()),
+            },
             GraphEdge::Coupled { .. } => DotEdge {
                 id: edge_id,
                 from: source.to_string(),

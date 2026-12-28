@@ -145,6 +145,9 @@ impl Graph<'_> {
                         native.dashed = !regions_equal;
                     }
                 }
+                GraphEdge::Aggregate { .. } => {
+                    native.color = Color::Purple;
+                }
                 GraphEdge::Coupled { .. } => {
                     native.color = Color::Red;
                     native.dashed = true;
