@@ -78,15 +78,30 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             ctxt,
         )?;
         let mut removed_edges = Vec::new();
+        // The identified removals not yet done, the next one last.
+        let mut round = Vec::new();
         loop {
             iteration += 1;
-            // A removal can label places and lifetime projections, which
-            // changes the edges that contain them, and can change capabilities.
-            // So each removal is identified in the graph the previous one left.
-            let Some(action) = self.identify_leaf_edges_to_remove(for_place) else {
+            // A whole round of identified leaves is removed before they are
+            // identified again, which saves a scan of the graph per removal.
+            // A removal can label places and lifetime projections, renaming
+            // other edges, so the round ends once an identified edge is no
+            // longer in the graph as it was. A deref removal, which labels the
+            // dereferenced place, is a round of its own.
+            if round.is_empty() {
+                round = self.identify_leaf_edges_to_remove(for_place);
+                round.reverse();
+            }
+            let Some(action) = round.pop() else {
                 self.merge_settled_snapshots()?;
                 break self.finish_weakening_places_with_dead_lifetime_projections(&removed_edges);
             };
+            if let RemovalAction::RemoveOtherEdge(edge, _) = &action
+                && self.pcg.borrow.graph.edges.get(edge.kind()) != Some(edge.conditions())
+            {
+                round.clear();
+                continue;
+            }
             match action {
                 RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
                     self.remove_deref_edges_to(place, edges, &reason)?;
@@ -359,8 +374,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         candidates.into_values().collect()
     }
 
-    /// Identifies the leaf edges to remove next: the deref edges to some place,
-    /// or else one other edge.
+    /// Identifies the leaf edges to remove next: the deref edges to one place,
+    /// or else all other removable leaf edges.
     ///
     /// If `ancestor_place` is defined, we only consider a subset of the edges.
     ///
@@ -376,7 +391,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     fn identify_leaf_edges_to_remove<'slf>(
         &'slf self,
         ancestor_place: Option<Place<'tcx>>,
-    ) -> Option<RemovalAction<'tcx>> {
+    ) -> Vec<RemovalAction<'tcx>> {
         enum ShouldKillNode {
             Yes { reason: Cow<'static, str> },
             No,
@@ -559,14 +574,17 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 })
                 .map(|(edge, deref)| Conditioned::new(*deref, edge.conditions.clone()))
                 .collect();
-            return Some(RemovalAction::RemoveDerefEdgesTo(place, edges, reason));
+            return vec![RemovalAction::RemoveDerefEdgesTo(place, edges, reason)];
         }
-        leaf_edges.iter().find_map(|edge| {
-            if matches!(edge.kind, BorrowPcgEdgeKind::Deref(_)) {
-                return None;
-            }
-            let reason = removal_reason(edge.kind)?;
-            Some(RemovalAction::RemoveOtherEdge(edge.to_owned_edge(), reason))
-        })
+        leaf_edges
+            .iter()
+            .filter_map(|edge| {
+                if matches!(edge.kind, BorrowPcgEdgeKind::Deref(_)) {
+                    return None;
+                }
+                let reason = removal_reason(edge.kind)?;
+                Some(RemovalAction::RemoveOtherEdge(edge.to_owned_edge(), reason))
+            })
+            .collect()
     }
 }
