@@ -11,7 +11,7 @@ use crate::{
         edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
         graph::Conditioned,
-        region_projection::LifetimeProjectionLabel,
+        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection, PlaceOrConst},
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -31,6 +31,7 @@ use crate::{
     utils::{
         CompilerCtxt, DataflowCtxt, DebugCtxt, HasBorrowCheckerCtxt, HasPlace, PackStrategy,
         data_structures::HashSet, display::DisplayWithCompilerCtxt, maybe_old::MaybeLabelledPlace,
+        place::maybe_remote::MaybeRemotePlace,
     },
 };
 use std::cmp::Ordering;
@@ -900,7 +901,11 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             // out of its future nodes: what flows into them from its
             // borrowers still flows on, and they stay future on both sides
             // of their future edges. Its other source nodes, such as an
-            // argument's projections after a call, still become current.
+            // argument's projections after a call, still become current, as
+            // long as their future edge ends in a future node: once that has
+            // become current, e.g. because the lender `*x` of `_4 = &mut *x`
+            // was restored, the edge carries what a call stored in `*x`,
+            // which the caller may still be owed.
             if obtain_type == ObtainType::ForStorageDead {
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
@@ -908,6 +913,25 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     ))
                     .not(),
                 );
+                let into_future_nodes = self
+                    .pcg
+                    .borrow
+                    .graph
+                    .edges()
+                    .filter_map(|edge| match edge.kind() {
+                        BorrowPcgEdgeKind::BorrowFlow(flow) if flow.short().is_future() => {
+                            let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) =
+                                flow.long().base()
+                            else {
+                                return None;
+                            };
+                            let source: LocalLifetimeProjection<'tcx> = flow.long().with_base(base);
+                            Some(LabelNodePredicate::Equals(source.into()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                predicate.push(LabelNodePredicate::Or(into_future_nodes));
             }
             self.record_and_apply_action(
                 BorrowPcgAction::label_lifetime_projection(
