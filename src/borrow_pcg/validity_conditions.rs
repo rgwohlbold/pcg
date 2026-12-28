@@ -325,6 +325,16 @@ impl ValidityConditions {
         changed
     }
 
+    /// Whether no path satisfies both `self` and `other`: both constrain the
+    /// branches of some block, to disjoint successors.
+    pub(crate) fn excludes(&self, other: &Self) -> bool {
+        self.all_branch_choices().any(|choices| {
+            other
+                .branch_choices_for(choices.from)
+                .is_some_and(|other| choices.chosen.is_disjoint(&other.chosen))
+        })
+    }
+
     pub(crate) fn join_result(
         &self,
         other: &Self,
