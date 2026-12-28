@@ -35,7 +35,7 @@ use crate::{
 };
 use std::cmp::Ordering;
 
-use crate::utils::{Place, SnapshotLocation};
+use crate::utils::{Place, SnapshotLocation, place::PlaceLike};
 
 use super::{PcgError, PcgVisitor};
 impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> {
@@ -911,10 +911,29 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     ))
                     .not(),
                 );
+                // Only what flows on into an argument's place behind a
+                // reference, such as `*x`, is kept: what flows into a local,
+                // e.g. `a` for `take(consume(&mut a))`, comes back to the
+                // local when the call's edges are removed.
+                let graph = self.pcg.borrow.graph();
+                let ctxt = self.ctxt;
+                let into_argument_referent = |node: &PcgNode<'tcx>| {
+                    graph.edges().any(|edge| {
+                        edge.blocked_nodes(ctxt).any(|n| PcgNode::from(n) == *node)
+                            && edge.blocked_by_nodes(ctxt).any(|blocked_by| {
+                                matches!(blocked_by, PcgNode::LifetimeProjection(rp)
+                                    if rp.base().local().as_usize() <= ctxt.body().arg_count
+                                        && !rp.base().place().is_owned(ctxt))
+                            })
+                    })
+                };
                 let owed = self.owed_lifetime_projections();
                 predicate.push(
                     LabelNodePredicate::Or(
-                        owed.into_iter().map(LabelNodePredicate::Equals).collect(),
+                        owed.into_iter()
+                            .filter(into_argument_referent)
+                            .map(LabelNodePredicate::Equals)
+                            .collect(),
                     )
                     .not(),
                 );
