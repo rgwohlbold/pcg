@@ -919,7 +919,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 let ctxt = self.ctxt;
                 let into_argument_referent = |node: &PcgNode<'tcx>| {
                     graph.edges().any(|edge| {
-                        edge.blocked_nodes(ctxt).any(|n| PcgNode::from(n) == *node)
+                        edge.blocked_nodes(ctxt).any(|n| n == *node)
                             && edge.blocked_by_nodes(ctxt).any(|blocked_by| {
                                 matches!(blocked_by, PcgNode::LifetimeProjection(rp)
                                     if rp.base().local().as_usize() <= ctxt.body().arg_count
