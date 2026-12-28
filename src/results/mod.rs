@@ -472,17 +472,17 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
                 }
             }
         }
+        let usage_capability = |usage: PlaceUsageType| match usage {
+            PlaceUsageType::Read => CapabilityKind::Read,
+            PlaceUsageType::Write => CapabilityKind::Write,
+            PlaceUsageType::Exclusive => CapabilityKind::Exclusive,
+        };
         let capability_of = |holder: Place<'tcx>, usage: PlaceUsageType| {
-            let usage_capability = match usage {
-                PlaceUsageType::Read => CapabilityKind::Read,
-                PlaceUsageType::Write => CapabilityKind::Write,
-                PlaceUsageType::Exclusive => CapabilityKind::Exclusive,
-            };
             initial_capabilities
                 .get(holder, ctxt)
                 .expect("a holder has a capability at the head")
-                .minimum(usage_capability)
-                .unwrap_or(usage_capability)
+                .minimum(usage_capability(usage))
+                .unwrap_or(usage_capability(usage))
         };
         let mut capabilities: BTreeMap<Place<'tcx>, CapabilityKind> = BTreeMap::new();
         let mut lifetime_projections = BTreeMap::new();
@@ -498,7 +498,16 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
                         .chain(own)
                         .reduce(PlaceUsageType::joined)
                         .unwrap_or(PlaceUsageType::Read);
-                    lifetime_projections.insert(projection, capability_of(holder, usage));
+                    // The holder's read capability at the head does not limit
+                    // a write of its referents in the loop: a shared borrow of
+                    // the holder at the head can end before the write, as in
+                    // `let _r = &this; *this.0 = 0;`.
+                    let capability = if usage.is_read() {
+                        capability_of(holder, usage)
+                    } else {
+                        usage_capability(usage)
+                    };
+                    lifetime_projections.insert(projection, capability);
                 }
             } else {
                 let usage = behind
