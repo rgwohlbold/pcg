@@ -12,4 +12,13 @@ fn pass_on<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) {
     // PCG: bb1[4] pre_operands: Remote(_2)↓'?8 -> y↓'?8 before bb0[4]:PreOperands
 }
 
+// The same through a local reborrow `r` of `*x`: when `r` dies, what flows
+// from it into `*x` is still owed to the caller.
+fn store_through_reborrow<'a, 'b>(x: &'a mut &'b mut i32, y: &'b mut i32) {
+    let r = &mut *x;
+    *r = y;
+    // PCG: bb0[9] pre_operands: Remote(_1)↓'?7 -> x↓'?7 before bb0[1]:PreOperands
+    // PCG: bb0[9] pre_operands: Remote(_2)↓'?8 -> y↓'?8 before bb0[4]:PreOperands
+}
+
 fn main() {}
