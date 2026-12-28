@@ -384,8 +384,8 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
     /// its lifetime projections holds what their references refer to.
     /// If the loop does not write the holder's own value, the holder is
     /// reported at `R` and each of its lifetime projections separately, with
-    /// the capability of its usages limited by the holder's, or at `R` if the
-    /// loop does not use its referents. If the loop writes the holder's own
+    /// the capability of its usages, or at `R` if the loop does not use its
+    /// referents. If the loop writes the holder's own
     /// value, the holder's capability also covers its referents, and its
     /// lifetime projections are not reported.
     ///
@@ -498,16 +498,7 @@ impl<'a, 'tcx: 'a> PcgBasicBlock<'a, 'tcx> {
                         .chain(own)
                         .reduce(PlaceUsageType::joined)
                         .unwrap_or(PlaceUsageType::Read);
-                    // The holder's read capability at the head does not limit
-                    // a write of its referents in the loop: a shared borrow of
-                    // the holder at the head can end before the write, as in
-                    // `let _r = &this; *this.0 = 0;`.
-                    let capability = if usage.is_read() {
-                        capability_of(holder, usage)
-                    } else {
-                        usage_capability(usage)
-                    };
-                    lifetime_projections.insert(projection, capability);
+                    lifetime_projections.insert(projection, usage_capability(usage));
                 }
             } else {
                 let usage = behind

@@ -28,3 +28,14 @@ cargo run
 4. After successful processing, you'll be automatically redirected to view the PCG visualization
 
 The visualization remains available at its unique URL until the server is restarted
+
+The upload form defaults to **Graphviz**, which generates DOT graphs only.
+Select **Custom Hypergraph SVG** to generate both SVG and DOT graphs. Set
+`PCG_LEGACY_GRAPH_RENDERER=false` when starting the server to change the form's
+default to **Custom Hypergraph SVG**. An explicit form selection overrides the
+server default.
+
+The viewer opens with the renderer selected during upload. Trace URLs without a
+`renderer` parameter open with **Graphviz**. Use **Settings → PCG renderer** to
+switch between renderers. If **Custom Hypergraph SVG** is selected for a snapshot
+without SVG, the viewer shows Graphviz and displays a status message.

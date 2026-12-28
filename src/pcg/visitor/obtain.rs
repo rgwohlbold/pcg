@@ -256,7 +256,26 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         edges: HashSet<Conditioned<DerefEdge<'tcx>>>,
         context: &str,
     ) -> Result<(), PcgError> {
+        // Only `deref_place` is labelled below, so every edge must be to it.
+        let ctxt = self.ctxt;
+        pcg_validity_assert!(
+            edges
+                .iter()
+                .all(|edge| edge.value.deref_place == deref_place),
+            [ctxt],
+            "All the deref edges removed together must be to {}",
+            deref_place.display_string(ctxt)
+        );
+        // Unlabelling a lifetime projection changes the edges that contain it,
+        // while removing an edge leaves the other edges unchanged. So all of
+        // `edges` are removed first. A projection that several edges block is
+        // unlabelled once, since a second unlabelling would change nothing.
+        let mut to_unlabel = Vec::new();
+        let mut blocked_projections = HashSet::default();
         for edge in edges {
+            if blocked_projections.insert(edge.value.blocked_lifetime_projection) {
+                to_unlabel.push(edge.value);
+            }
             let borrow_edge: BorrowPcgEdge<'tcx> =
                 BorrowPcgEdge::new(edge.value.into(), edge.conditions);
             self.apply_action(
@@ -267,7 +286,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 )
                 .into(),
             )?;
-            self.unlabel_blocked_region_projections_if_applicable(&edge.value, context)?;
+        }
+        for deref in to_unlabel {
+            self.unlabel_blocked_region_projections_if_applicable(&deref, context)?;
         }
         if let Some(deref_place) = deref_place.as_current_place() {
             self.apply_action(
@@ -914,9 +935,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             // borrowers still flows on, and they stay future on both sides
             // of their future edges. Its other source nodes, such as an
             // argument's projections after a call, still become current,
-            // unless they hold what the caller is still owed, e.g. what the
-            // call stored in `*x` for `_4 = &mut *x`: the call then stays
-            // until the return, where the caller gets it back.
+            // unless they hold what the caller is still owed and it flows
+            // into an argument's referent, e.g. what the call stored in `*x`
+            // for `_4 = &mut *x`: the call then stays until the return, where
+            // the caller gets it back.
             if obtain_type == ObtainType::ForStorageDead {
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
@@ -924,27 +946,23 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     ))
                     .not(),
                 );
-                // Only what flows on into an argument's place behind a
-                // reference, such as `*x`, is kept: what flows into a local,
-                // e.g. `a` for `take(consume(&mut a))`, comes back to the
-                // local when the call's edges are removed.
-                let graph = self.pcg.borrow.graph();
                 let ctxt = self.ctxt;
+                let fg = self.pcg.borrow.graph.frozen_graph();
                 let into_argument_referent = |node: &PcgNode<'tcx>| {
-                    graph.edges().any(|edge| {
-                        edge.blocked_nodes(ctxt).any(|n| n == *node)
-                            && edge.blocked_by_nodes(ctxt).any(|blocked_by| {
-                                matches!(blocked_by, PcgNode::LifetimeProjection(rp)
-                                    if rp.base().local().as_usize() <= ctxt.body().arg_count
-                                        && !rp.base().place().is_owned(ctxt))
-                            })
+                    fg.get_edges_blocking(*node, ctxt.bc_ctxt()).iter().any(|edge| {
+                        edge.blocked_by_nodes(ctxt).any(|n| {
+                            matches!(n, PcgNode::LifetimeProjection(rp)
+                                if rp.base().local().as_usize() <= ctxt.body().arg_count
+                                    && !rp.base().place().is_owned(ctxt))
+                        })
                     })
                 };
                 let owed = owed.unwrap();
                 predicate.push(
                     LabelNodePredicate::Or(
-                        owed.into_iter()
-                            .filter(into_argument_referent)
+                        owed.iter()
+                            .filter(|node| into_argument_referent(node))
+                            .copied()
                             .map(LabelNodePredicate::Equals)
                             .collect(),
                     )
@@ -1068,6 +1086,25 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             self.render_debug_graph(None, "after step 4");
         }
 
+        // Rust never accesses a part of a place without a value, except to
+        // give it a value after all of its parts were moved out, and such
+        // parts stay unpacked (see `collapse_iteration`). So no statement
+        // unpacks an owned place at write capability. Joins still do, where
+        // the other path has a part of the place borrowed; we would like to
+        // rule out unpacking at write capability everywhere. Dereferencing a
+        // reference is not an unpack: it adds a deref edge to the borrow graph.
+        let ctxt = self.ctxt;
+        pcg_validity_assert!(
+            !place.iter_projections().any(|(base, elem)| {
+                let base: Place<'tcx> = base.into();
+                (elem != mir::ProjectionElem::Deref || base.ty(ctxt).ty.is_box())
+                    && base.as_owned_place(ctxt).is_some()
+                    && self.pcg.capability_of(base, ctxt) == Some(CapabilityKind::Write)
+            }),
+            [ctxt],
+            "obtaining {} unpacks a place at write capability",
+            place.display_string(self.ctxt)
+        );
         self.expand_to(place, obtain_type, self.ctxt)?;
 
         // The expansion may have created the lifetime projections of `place`,

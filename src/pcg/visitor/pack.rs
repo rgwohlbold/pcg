@@ -11,13 +11,15 @@ use crate::{
         edge::{
             abstraction::FunctionCallOrLoop,
             borrow::BorrowEdge,
-            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, private::FutureEdgeKind},
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
         },
         edge_data::EdgeData,
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
-        region_projection::{LocalLifetimeProjection, PcgRegion, PlaceOrConst},
+        region_projection::{
+            LifetimeProjectionLabel, LocalLifetimeProjection, PcgRegion, PlaceOrConst,
+        },
         unblock_graph::UnblockGraph,
     },
     coupling::PcgCoupledEdgeKind,
@@ -28,7 +30,7 @@ use crate::{
     },
     rustc_interface::middle::{mir, ty},
     utils::{
-        DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place,
+        DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place, PlaceLike,
         data_structures::{HashMap, HashSet},
         display::DisplayWithCompilerCtxt,
         maybe_old::MaybeLabelledPlace,
@@ -38,17 +40,6 @@ use crate::{
 
 type Reason = Cow<'static, str>;
 
-struct WithReason<T> {
-    pub(crate) value: T,
-    pub(crate) reason: Reason,
-}
-
-struct EdgesToRemove<'tcx> {
-    deref_edges:
-        HashMap<MaybeLabelledPlace<'tcx>, WithReason<HashSet<Conditioned<DerefEdge<'tcx>>>>>,
-    other_edges: Vec<WithReason<BorrowPcgEdge<'tcx>>>,
-}
-
 #[allow(clippy::large_enum_variant)]
 enum RemovalAction<'tcx> {
     RemoveDerefEdgesTo(
@@ -57,60 +48,6 @@ enum RemovalAction<'tcx> {
         Reason,
     ),
     RemoveOtherEdge(BorrowPcgEdge<'tcx>, Reason),
-}
-
-impl<'tcx> EdgesToRemove<'tcx> {
-    fn new() -> Self {
-        Self {
-            deref_edges: HashMap::default(),
-            other_edges: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, edge: &BorrowPcgEdge<'tcx>, reason: Reason) {
-        match edge.kind() {
-            BorrowPcgEdgeKind::Deref(deref) => {
-                if let Some(deref_edges) = self.deref_edges.get_mut(&deref.deref_place) {
-                    deref_edges
-                        .value
-                        .insert(Conditioned::new(*deref, edge.conditions().clone()));
-                } else {
-                    self.deref_edges.insert(
-                        deref.deref_place,
-                        WithReason {
-                            value: vec![Conditioned::new(*deref, edge.conditions().clone())]
-                                .into_iter()
-                                .collect(),
-                            reason,
-                        },
-                    );
-                }
-            }
-            _ => self.other_edges.push(WithReason {
-                value: edge.clone(),
-                reason,
-            }),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.deref_edges.is_empty() && self.other_edges.is_empty()
-    }
-
-    fn removal_actions(self) -> Vec<RemovalAction<'tcx>> {
-        let mut actions = Vec::new();
-        for (place, deref_edges) in self.deref_edges {
-            actions.push(RemovalAction::RemoveDerefEdgesTo(
-                place,
-                deref_edges.value,
-                deref_edges.reason,
-            ));
-        }
-        for edge in self.other_edges {
-            actions.push(RemovalAction::RemoveOtherEdge(edge.value, edge.reason));
-        }
-        actions
-    }
 }
 
 impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
@@ -156,85 +93,84 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         let mut expired = Vec::new();
         // The nodes that hold what a removed call's wand returned.
         let mut returned_by_wand = HashSet::default();
+        // The identified removals not yet done, the next one last.
+        let mut round = Vec::new();
         loop {
             iteration += 1;
-            let edges_to_remove = self.identify_leaf_edges_to_remove(for_place);
-            if edges_to_remove.is_empty() {
-                break self.finish_weakening_places_with_dead_lifetime_projections(&removed_edges);
+            // A whole round of identified leaves is removed before they are
+            // identified again, which saves a scan of the graph per removal.
+            // A removal can label places and lifetime projections, renaming
+            // other edges, so the round ends once an identified edge is no
+            // longer in the graph as it was. A deref removal, which labels the
+            // dereferenced place, is a round of its own.
+            if round.is_empty() {
+                round = self.identify_leaf_edges_to_remove(for_place);
+                round.reverse();
             }
-            // A removal can label places, renaming other edges (removing a
-            // deref edge labels the dereferenced place), so the leaves are
-            // identified again after a removal of deref edges, or once an
-            // identified edge is no longer in the graph as it was. Other
-            // removals do not make an identified edge owed: only a deref
-            // removal makes a place old, and other renamings turn future
-            // nodes current or label them, which only shrinks the owed set.
-            for action in edges_to_remove.removal_actions() {
-                if let RemovalAction::RemoveOtherEdge(edge, _) = &action
-                    && self.pcg.borrow.graph.edges.get(edge.kind()) != Some(edge.conditions())
-                {
-                    break;
+            let Some(action) = round.pop() else {
+                self.merge_settled_snapshots()?;
+                break self.finish_weakening_places_with_dead_lifetime_projections(&removed_edges);
+            };
+            if let RemovalAction::RemoveOtherEdge(edge, _) = &action
+                && self.pcg.borrow.graph.edges.get(edge.kind()) != Some(edge.conditions())
+            {
+                round.clear();
+                continue;
+            }
+            match action {
+                RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
+                    self.remove_deref_edges_to(place, edges, &reason)?;
                 }
-                let is_deref = matches!(action, RemovalAction::RemoveDerefEdgesTo(..));
-                match action {
-                    RemovalAction::RemoveDerefEdgesTo(place, edges, reason) => {
-                        self.remove_deref_edges_to(place, edges, &reason)?;
-                    }
-                    RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
-                        let mut borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
-                        // An edge through the referent of a reborrow this cleanup
-                        // removed is redirected to the lender before its removal.
-                        if let Some(redirected) =
-                            self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
-                        {
-                            self.record_and_apply_action(
-                                BorrowPcgAction::replace_edge(
-                                    borrow_pcg_edge.clone(),
-                                    redirected.clone(),
-                                    "redirect an edge through an expired reborrow to its lender",
-                                )
-                                .into(),
-                            )?;
-                            borrow_pcg_edge = redirected;
-                        }
-                        let returning =
-                            self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
-                        self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
-                        self.remove_edge_and_perform_associated_state_updates(
-                            &borrow_pcg_edge,
-                            &reason,
+                RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                    let mut borrow_pcg_edge = self.aggregate_into_holder_first(borrow_pcg_edge);
+                    // An edge through the referent of a reborrow this cleanup
+                    // removed is redirected to the lender before its removal.
+                    if let Some(redirected) =
+                        self.redirected_through_expired_reborrow(&borrow_pcg_edge, &expired)?
+                    {
+                        self.record_and_apply_action(
+                            BorrowPcgAction::replace_edge(
+                                borrow_pcg_edge.clone(),
+                                redirected.clone(),
+                                "redirect an edge through an expired reborrow to its lender",
+                            )
+                            .into(),
                         )?;
-                        // Added only to state the move, and forgotten again so that
-                        // it cannot form a cycle with an edge kept on another branch.
-                        if let Some(returning) = returning {
-                            self.record_and_apply_action(
-                                BorrowPcgAction::add_edge(
-                                    returning.clone(),
-                                    "Return the contents of a removed edge's blocking node",
-                                )
-                                .into(),
-                            )?;
-                            self.record_and_apply_action(
-                                BorrowPcgAction::remove_edge(
-                                    returning,
-                                    PermissionSemantics::Ignore,
-                                    "Returned the contents of a removed edge's blocking node"
-                                        .to_owned(),
-                                )
-                                .into(),
-                            )?;
-                        }
-                        if let BorrowPcgEdgeKind::Borrow(borrow) = borrow_pcg_edge.kind()
-                            && borrow.is_mut()
-                            && borrow.holder().is_none()
-                        {
-                            expired.push(borrow.clone());
-                        }
-                        removed_edges.push(borrow_pcg_edge);
+                        borrow_pcg_edge = redirected;
                     }
-                }
-                if is_deref {
-                    break;
+                    let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
+                    self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
+                    self.remove_edge_and_perform_associated_state_updates(
+                        &borrow_pcg_edge,
+                        &reason,
+                    )?;
+                    // Added only to state the move, and forgotten again so that
+                    // it cannot form a cycle with an edge kept on another branch.
+                    if let Some(returning) = returning {
+                        self.record_and_apply_action(
+                            BorrowPcgAction::add_edge(
+                                returning.clone(),
+                                "Return the contents of a removed edge's blocking node",
+                            )
+                            .into(),
+                        )?;
+                        self.record_and_apply_action(
+                            BorrowPcgAction::remove_edge(
+                                returning,
+                                PermissionSemantics::Ignore,
+                                "Returned the contents of a removed edge's blocking node"
+                                    .to_owned(),
+                            )
+                            .into(),
+                        )?;
+                    }
+                    if let BorrowPcgEdgeKind::Borrow(borrow) = borrow_pcg_edge.kind()
+                        && borrow.is_mut()
+                        && borrow.holder().is_none()
+                    {
+                        expired.push(borrow.clone());
+                    }
+                    removed_edges.push(borrow_pcg_edge);
                 }
             }
             if iteration % 10 == 0 {
@@ -525,11 +461,11 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     /// also keeps alive the borrows leading to it. The borrow checker doesn't
     /// see this: for `let r = &mut x; let p = r as *mut i32; x = 1; *p = 2;` it
     /// accepts the access to `x`, since `r` is dead. Such an access invalidates
-    /// the raw pointers derived from the loan, so the delegations are removed:
-    /// the raw pointers no longer give access to the loaned place. The raw
-    /// pointers keep their own capability, since their values stay valid (`p`
-    /// can still be copied). A delegation of `place` itself is unaffected, since
-    /// `place` is not lent out to the raw pointer.
+    /// the raw pointers derived from the loan, so the delegations are removed
+    /// and the raw pointers lose their capability. A delegation of `place`
+    /// itself is unaffected, since `place` is not lent out to the raw pointer.
+    /// A delegation of a strict projection of `place` is cut, since it keeps
+    /// `place` expanded.
     pub(crate) fn cut_delegations_through_loans_of(
         &mut self,
         place: Place<'tcx>,
@@ -574,6 +510,15 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     /// The whole aliased place is used rather than the corresponding subplace,
     /// since a pointer cast may have changed the pointee type. This can only
     /// cut more delegations, never fewer.
+    ///
+    /// The delegations of strict projections of an accessed place are
+    /// included as well, even without a loan in between: for
+    /// `let r = &mut s; let p = &raw mut (*r).f; *r = S { f: 2 }; *p;` the
+    /// delegation of `(*r).f` keeps `*r` expanded, so the write to `*r` could
+    /// not pack it and weaken its capability. This holds at any depth, e.g.
+    /// for `(*r).f1.f2.f3`, but not through a reference: for
+    /// `p = &raw mut (*(*r).f).g`, a write to `*r` replaces the reference
+    /// `(*r).f`, not the memory `p` points to, so `p` stays valid.
     fn delegations_through_loans_of(&self, place: Place<'tcx>) -> Vec<BorrowPcgEdge<'tcx>> {
         let ctxt = self.ctxt.bc_ctxt();
         let graph = self.pcg.borrows_graph();
@@ -594,18 +539,30 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             .collect::<Vec<_>>();
         let mut worklist = graph
             .edges()
-            .filter(|edge| {
-                let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
-                    return false;
-                };
-                borrow
+            .filter(|edge| match edge.kind {
+                BorrowPcgEdgeKind::Borrow(borrow) => borrow
                     .blocked_place
                     .as_current_place()
                     .is_some_and(|blocked| {
                         accessed
                             .iter()
                             .any(|&accessed| blocked.conflicts_with(accessed))
-                    })
+                    }),
+                // A delegation of a strict projection of the accessed place
+                // keeps the accessed place expanded, so it cannot be packed
+                // to regain its capability. A projection through a reference
+                // is excluded: it lies in the memory the reference points to,
+                // which an access to the accessed place does not touch.
+                BorrowPcgEdgeKind::Delegation(delegation) => delegation
+                    .aliased_place
+                    .as_current_place()
+                    .is_some_and(|aliased| {
+                        accessed.iter().any(|&accessed| {
+                            accessed.is_strict_prefix_of(aliased)
+                                && !aliased.projects_indirection_from(accessed, ctxt)
+                        })
+                    }),
+                _ => false,
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .collect::<Vec<_>>();
@@ -640,29 +597,27 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         &mut self,
         place: Place<'tcx>,
     ) -> Result<(), PcgError> {
-        loop {
-            let to_pack = self.packable_expansions_at_or_below(place);
-            if to_pack.is_empty() {
-                return Ok(());
-            }
-            for edge in to_pack {
-                self.remove_edge_and_perform_associated_state_updates(
-                    &edge,
-                    &format!(
-                        "Pack expansions to obtain {}",
-                        place.display_string(self.ctxt)
-                    ),
-                )?;
-            }
+        // Packing an expansion can label lifetime projections, which changes
+        // the edges that contain them, and can change capabilities. So each
+        // expansion to pack is identified in the graph the previous packing
+        // left.
+        while let Some(edge) = self.packable_expansion_at_or_below(place) {
+            self.remove_edge_and_perform_associated_state_updates(
+                &edge,
+                &format!(
+                    "Pack expansions to obtain {}",
+                    place.display_string(self.ctxt)
+                ),
+            )?;
         }
+        Ok(())
     }
 
-    fn packable_expansions_at_or_below(&self, place: Place<'tcx>) -> Vec<BorrowPcgEdge<'tcx>> {
+    fn packable_expansion_at_or_below(&self, place: Place<'tcx>) -> Option<BorrowPcgEdge<'tcx>> {
         let fg = self.pcg.borrow.graph.frozen_graph();
         fg.leaf_edges(self.ctxt)
             .into_iter()
-            .map(BorrowPcgEdgeLike::to_owned_edge)
-            .filter(|edge| {
+            .find(|edge| {
                 let BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) = edge.kind() else {
                     return false;
                 };
@@ -672,10 +627,89 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .is_some_and(|base| place.is_prefix_of(base))
                     && expansion.is_packable(self.pcg.place_capabilities, self.ctxt)
             })
-            .collect()
+            .map(BorrowPcgEdgeLike::to_owned_edge)
     }
 
-    /// Identifies the set of edges that should be removed from the graph
+    /// Mutable borrows, expansions of lifetime projections, assignments and
+    /// loops can label a lifetime projection `rp` as a snapshot and add an edge
+    /// from the snapshot to the future `rp`. The snapshot is *settled* once `rp`
+    /// is current again and that edge is the snapshot's only use. A settled
+    /// snapshot is merged into `rp`, so that repeated borrows of a place do not
+    /// build up a chain of snapshots. The edges into the snapshot must hold
+    /// under the same conditions as its edge into `rp`, so that they keep their
+    /// conditions when they point to `rp`.
+    fn merge_settled_snapshots(&mut self) -> Result<(), PcgError> {
+        for (edge, snapshot) in self.settled_snapshots() {
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(
+                    edge,
+                    PermissionSemantics::Ignore,
+                    "Snapshot is settled",
+                )
+                .into(),
+            )?;
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_lifetime_projection_label(snapshot, "Snapshot is settled")
+                    .into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The settled snapshots, each with its edge into the current projection.
+    /// Each such edge ends at an unlabelled projection, so merging one snapshot
+    /// does not change another one's edge, and all of them can be merged in one
+    /// pass. Merging a snapshot can settle a snapshot whose edge led into it;
+    /// the next packing merges that one.
+    fn settled_snapshots(&self) -> Vec<(BorrowPcgEdge<'tcx>, LocalLifetimeProjection<'tcx>)> {
+        let ctxt = self.ctxt.bc_ctxt();
+        let graph = &self.pcg.borrow.graph;
+        let mut candidates: HashMap<
+            PcgNode<'tcx>,
+            (BorrowPcgEdge<'tcx>, LocalLifetimeProjection<'tcx>),
+        > = graph
+            .edges()
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind else {
+                    return None;
+                };
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base else {
+                    return None;
+                };
+                let snapshot = flow.long().with_base(base);
+                (flow.kind == BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf)
+                    && matches!(snapshot.label(), Some(LifetimeProjectionLabel::Location(_)))
+                    && snapshot.with_label(None, ctxt) == flow.short())
+                .then(|| (snapshot.into(), (edge.to_owned_edge(), snapshot)))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        for edge in graph.edges() {
+            for node in edge.kind.blocked_nodes(ctxt) {
+                if candidates
+                    .get(&node)
+                    .is_some_and(|(own, _)| own.kind() != edge.kind)
+                {
+                    candidates.remove(&node);
+                }
+            }
+            for node in edge.kind.blocked_by_nodes(ctxt) {
+                let node = node.into();
+                if candidates
+                    .get(&node)
+                    .is_some_and(|(own, _)| own.conditions() != edge.conditions)
+                {
+                    candidates.remove(&node);
+                }
+            }
+        }
+        candidates.into_values().collect()
+    }
+
+    /// Identifies the leaf edges to remove next: the deref edges to one place,
+    /// or else all other removable leaf edges.
     ///
     /// If `ancestor_place` is defined, we only consider a subset of the edges.
     ///
@@ -691,7 +725,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
     fn identify_leaf_edges_to_remove<'slf>(
         &'slf self,
         ancestor_place: Option<Place<'tcx>>,
-    ) -> EdgesToRemove<'tcx> {
+    ) -> Vec<RemovalAction<'tcx>> {
         enum ShouldKillNode {
             Yes { reason: Cow<'static, str> },
             No,
@@ -798,7 +832,6 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             No,
         }
 
-        let mut edges_to_remove = EdgesToRemove::new();
         let fg = self.pcg.borrow.graph.frozen_graph();
         let location = self.location();
         // The expansion of a lifetime projection by a part of its place whose
@@ -899,31 +932,49 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 }
             }
         };
-        let leaf_edges = fg.leaf_edges(self.ctxt);
-        for edge in leaf_edges.into_iter().map(BorrowPcgEdgeLike::to_owned_edge) {
-            tracing::debug!(
-                "Checking leaf edge: {}",
-                edge.value.display_string(self.ctxt)
-            );
-            if let BorrowPcgEdgeKind::Delegation(delegation) = edge.value {
-                if let ShouldKillNode::Yes { reason } =
-                    should_kill_node(delegation.rawptr_place.into(), &fg)
-                {
-                    edges_to_remove.push(&edge, reason);
-                    let edges =
-                        fg.get_edges_blocking(delegation.rawptr_place.into(), self.ctxt.bc_ctxt());
-                    for edge_to_remove in edges {
-                        edges_to_remove.push(
-                            &edge_to_remove.to_owned_edge(),
-                            "Delegation edge is removed".into(),
-                        );
-                    }
+        let removal_reason = |edge: &BorrowPcgEdgeKind<'tcx>| {
+            tracing::debug!("Checking leaf edge: {}", edge.display_string(self.ctxt));
+            if let BorrowPcgEdgeKind::Delegation(delegation) = edge {
+                match should_kill_node(delegation.rawptr_place.into(), &fg) {
+                    ShouldKillNode::Yes { reason } => Some(reason),
+                    ShouldKillNode::No => None,
                 }
-            } else if let ShouldPackEdge::Yes { reason } = should_pack_edge(edge.kind()) {
-                edges_to_remove.push(&edge, reason);
+            } else {
+                match should_pack_edge(edge) {
+                    ShouldPackEdge::Yes { reason } => Some(reason),
+                    ShouldPackEdge::No => None,
+                }
             }
+        };
+        let leaf_edges = fg.leaf_edges(self.ctxt);
+        let deref_edges = || {
+            leaf_edges.iter().filter_map(|edge| match edge.kind {
+                BorrowPcgEdgeKind::Deref(deref) => Some((edge, deref)),
+                _ => None,
+            })
+        };
+        // The removable deref edges to one place are removed together.
+        if let Some((place, reason)) = deref_edges()
+            .find_map(|(edge, deref)| Some((deref.deref_place, removal_reason(edge.kind)?)))
+        {
+            let edges = deref_edges()
+                .filter(|(edge, deref)| {
+                    deref.deref_place == place && removal_reason(edge.kind).is_some()
+                })
+                .map(|(edge, deref)| Conditioned::new(*deref, edge.conditions.clone()))
+                .collect();
+            return vec![RemovalAction::RemoveDerefEdgesTo(place, edges, reason)];
         }
-        edges_to_remove
+        leaf_edges
+            .iter()
+            .filter_map(|edge| {
+                if matches!(edge.kind, BorrowPcgEdgeKind::Deref(_)) {
+                    return None;
+                }
+                let reason = removal_reason(edge.kind)?;
+                Some(RemovalAction::RemoveOtherEdge(edge.to_owned_edge(), reason))
+            })
+            .collect()
     }
 }
 

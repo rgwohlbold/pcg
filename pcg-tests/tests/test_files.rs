@@ -27,11 +27,7 @@ fn check_test_files() {
     //     common::run_pcg_on_file(test_file);
     // });
 
-    let failed: Vec<_> = test_files
-        .iter()
-        .filter(|test_file| {
-            std::panic::catch_unwind(|| common::run_pcg_on_file(test_file)).is_err()
-        })
-        .collect();
-    assert!(failed.is_empty(), "Failed test files: {failed:#?}");
+    test_files.iter().for_each(|test_file| {
+        common::run_pcg_on_file(test_file);
+    });
 }

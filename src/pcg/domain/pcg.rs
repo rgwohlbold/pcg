@@ -318,7 +318,7 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
 
         match place.as_owned_place(ctxt) {
             Some(owned) => self.owned.leaf_places(ctxt).contains(&owned),
-            None => true,
+            None => self.borrow.graph().contains(place, ctxt.bc_ctxt()),
         }
     }
 
@@ -742,7 +742,14 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 {
                     return None;
                 }
-                let can_add = own.edges_blocking(base.into(), ctxt).next().is_none()
+                // A place that this path has only written, e.g. a result
+                // whose borrows have ended here, or that holds another
+                // variant, has nothing to view.
+                let readable = base.base().as_current_place().is_some_and(|place| {
+                    self.capability_of(place, ctxt).is_some_and(|c| !c.is_write())
+                });
+                let can_add = readable
+                    && own.edges_blocking(base.into(), ctxt).next().is_none()
                     && !std::iter::once(base)
                         .chain(expansion.expansion().iter().copied())
                         .any(|node| own.contains(node.with_placeholder_label(ctxt), ctxt));
