@@ -332,6 +332,9 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
             BorrowPcgActionKind::ReplaceEdge { old, new } => {
                 let removed = self.remove(&old.value, capabilities, ctxt);
                 let inserted = self.graph_mut().insert(new.clone(), ctxt);
+                // Like a relabelling, replacing an edge can change what other
+                // edges lead to.
+                self.graph_mut().relabelled |= removed || inserted;
                 ApplyActionResult::from_changed(removed || inserted)
             }
             BorrowPcgActionKind::LabelLifetimeProjection(action) => {
