@@ -166,12 +166,6 @@ where
         if short_matches {
             changed |= self.target.label_lifetime_projection(label);
         }
-        // Drop trivial self-loops created when relabelling makes both ends
-        // identical (e.g. `x|'a before L -> x|'a FUTURE` after both become
-        // current `x|'a`).
-        if self.source == self.target.rebase() {
-            return LabelLifetimeProjectionResult::ShouldCollapse;
-        }
         self.assert_validity(ctxt);
         changed
     }
