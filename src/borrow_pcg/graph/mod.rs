@@ -84,6 +84,11 @@ where
                 && rp.base.as_current_place().is_some()
             {
                 let current_rp = rp.with_label(None, ctxt);
+                // Only a node of the graph can have edges, which saves
+                // scanning all edges for each future node.
+                if !nodes.contains(&PcgNode::LifetimeProjection(current_rp.rebase())) {
+                    continue;
+                }
                 let conflicting_edges =
                     self.edges_blocking(PcgNode::LifetimeProjection(current_rp.rebase()), ctxt)
                         .chain(self.edges_blocked_by(
