@@ -9,7 +9,9 @@ use crate::{
         place_capabilities::PlaceCapabilities,
     },
     rustc_interface::middle::mir,
-    utils::{CompilerCtxt, Place, SnapshotLocation, data_structures::HashSet},
+    utils::{
+        CompilerCtxt, HasBorrowCheckerCtxt, Place, SnapshotLocation, data_structures::HashSet,
+    },
 };
 
 pub(crate) type JoinCtxt<'a, 'tcx> = CompilerCtxtWithSettings<'a, 'tcx>;
@@ -30,6 +32,16 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
     fn apply_action(&mut self, action: PcgAction<'tcx>) -> Result<(), PcgError> {
         match action {
             PcgAction::Borrow(mut action) => {
+                let moves = self
+                    .data
+                    .borrows
+                    .graph()
+                    .held_borrow_moves(&action.kind, self.ctxt.bc_ctxt());
+                for mut moved in moves {
+                    self.data
+                        .borrows
+                        .apply_action(&mut moved, self.data.capabilities, self.ctxt);
+                }
                 self.data
                     .borrows
                     .apply_action(&mut action, self.data.capabilities, self.ctxt);

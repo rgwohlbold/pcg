@@ -289,6 +289,20 @@ impl<'tcx> BorrowEdge<'tcx> {
         }
     }
 
+    /// The same borrow, its reference stored in `holder`, blocked by the
+    /// version `label` of `holder`'s lifetime projection.
+    pub(crate) fn held_by(
+        &self,
+        holder: MaybeLabelledPlace<'tcx>,
+        label: Option<LifetimeProjectionLabel>,
+    ) -> Self {
+        Self {
+            holder: Some(holder),
+            assigned_lifetime_projection_label: label,
+            ..self.clone()
+        }
+    }
+
     /// The place whose lifetime projection blocks the borrow: the holder, or
     /// else the assigned reference.
     #[must_use]
