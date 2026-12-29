@@ -11,13 +11,14 @@ use std::{borrow::Cow, marker::PhantomData};
 
 use crate::{
     borrow_pcg::{
+        GeneralizedLifetime,
         edge_data::{LabelEdgeLifetimeProjections, LabelNodePredicate, NodeReplacement},
         has_pcs_elem::LabelLifetimeProjectionResult,
         region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
         validity_conditions::ValidityConditionOps,
     },
     coupling::PcgCoupledEdgeKind,
-    error::PcgUnsupportedError,
+    error::{PcgError, PcgUnsupportedError},
     owned_pcg::ExpandedPlace,
     pcg::{PcgNode, PcgNodeLike, PcgNodeWithPlace},
     rustc_interface::{data_structures::fx::FxHashSet, middle::mir},
@@ -41,9 +42,16 @@ use super::{
     edge_data::EdgeData,
     validity_conditions::ValidityConditions,
 };
-use crate::borrow_pcg::edge::{abstraction::AbstractionEdge, kind::BorrowPcgEdgeKind};
+use crate::borrow_pcg::{
+    action::BorrowPcgActionKind,
+    borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
+    edge::{abstraction::AbstractionEdge, kind::BorrowPcgEdgeKind},
+};
 
-use crate::coupling::{MaybeCoupledEdgeKind, MaybeCoupledEdges, PcgCoupledEdges};
+use crate::{
+    action::BorrowPcgAction,
+    coupling::{MaybeCoupledEdgeKind, MaybeCoupledEdges, PcgCoupledEdges},
+};
 
 /// The Borrow PCG Graph.
 #[derive(Clone, Debug)]
@@ -262,6 +270,170 @@ impl<'tcx, P: PcgNodeComponent, VC> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx, P
 }
 
 impl<'tcx> BorrowsGraph<'tcx> {
+    /// The replacements that keep each mutable borrow blocked by the lifetime
+    /// projection that holds its reference when `action` splits a lifetime
+    /// projection into those of the parts of its place, or joins them into it
+    /// again: the addition of a lifetime projection's expansion, and the
+    /// removal of the expansion of a current one that returns the parts'
+    /// contents to it. The replacements are applied before the action.
+    pub(crate) fn held_borrow_moves(
+        &self,
+        action: &BorrowPcgActionKind<'tcx>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Vec<BorrowPcgAction<'tcx>> {
+        match action {
+            BorrowPcgActionKind::AddEdge { edge } => {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(
+                    expansion @ BorrowPcgExpansion::LifetimeProjection(_),
+                ) = edge.kind()
+                else {
+                    return vec![];
+                };
+                // The part that a held borrow's reference is in holds it.
+                // The expansion of a snapshot is added before the base's
+                // current projection is labelled as that snapshot, so the
+                // borrows the current projection holds move too.
+                let parts = expansion.expansion();
+                let mut bases = vec![expansion.base()];
+                if let PcgNode::LifetimeProjection(base) = expansion.base()
+                    && let Some(LifetimeProjectionLabel::Location(_)) = base.label()
+                    && !self.contains(base, ctxt)
+                {
+                    bases.push(PcgNode::LifetimeProjection(base.with_label(None, ctxt)));
+                }
+                self.held_borrow_moves_from(
+                    &bases,
+                    |borrow| {
+                        parts.iter().find_map(|part| match part {
+                            PcgNode::LifetimeProjection(part)
+                                if part
+                                    .base()
+                                    .place()
+                                    .is_prefix_of(borrow.assigned_ref().place()) =>
+                            {
+                                Some((part.base(), part.label()))
+                            }
+                            _ => None,
+                        })
+                    },
+                    ctxt,
+                )
+            }
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(
+                    expansion @ BorrowPcgExpansion::LifetimeProjection(projection_expansion),
+                ) = edge.kind()
+                else {
+                    return vec![];
+                };
+                let base = projection_expansion.base;
+                if base.label().is_some() {
+                    return vec![];
+                }
+                self.held_borrow_moves_from(
+                    &expansion.expansion(),
+                    |_| Some((base.base(), None)),
+                    ctxt,
+                )
+            }
+            _ => vec![],
+        }
+    }
+
+    /// For a mutable borrow whose reference is stored in a part of the place
+    /// whose lifetime projection blocks it, e.g. in `p.left` with the borrow
+    /// blocked by `p↓'a`: the expansions of that projection down to the
+    /// reference's, one level each, and the borrow once they are added, then
+    /// blocked by the reference's projection (as `held_borrow_moves` moves
+    /// it). No expansions for any other borrow.
+    pub(crate) fn expansions_to_stored_reference(
+        borrow: &BorrowEdge<'tcx>,
+        conditions: &ValidityConditions,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Result<(Vec<BorrowPcgEdge<'tcx>>, BorrowEdge<'tcx>), PcgError> {
+        let mut borrow = borrow.clone();
+        let mut expansions = vec![];
+        while borrow.is_mut()
+            && let Some(holder) = borrow.holder()
+        {
+            let reference = borrow.assigned_ref().place();
+            let place = holder.place();
+            if place.projection.len() >= reference.projection.len()
+                || !place.is_prefix_of(reference)
+                || matches!(
+                    reference.projection[place.projection.len()],
+                    mir::ProjectionElem::Deref
+                )
+            {
+                break;
+            }
+            let node = borrow.assigned_lifetime_projection(ctxt);
+            let region: GeneralizedLifetime<'tcx> = node.region(ctxt);
+            let Some(place_expansion) = place
+                .expand_one_level(reference, ctxt)?
+                .place_expansion_for_region(region, ctxt)
+            else {
+                break;
+            };
+            let parts = place_expansion
+                .elems()
+                .into_iter()
+                .map(|elem| node.project_deeper(elem, ctxt))
+                .collect::<Result<Vec<_>, _>>()?;
+            let Some(part) = parts
+                .iter()
+                .find(|part| part.base().place().is_prefix_of(reference))
+                .copied()
+            else {
+                break;
+            };
+            expansions.push(BorrowPcgEdge::new(
+                BorrowPcgExpansion::LifetimeProjection(BorrowPcgExpansionData {
+                    base: node,
+                    expansion: parts,
+                    guide: place_expansion.guide(),
+                })
+                .into(),
+                conditions.clone(),
+            ));
+            borrow = borrow.held_by(part.base(), part.label());
+        }
+        Ok((expansions, borrow))
+    }
+
+    /// The replacements that make the held mutable borrows blocked by `nodes`
+    /// held by `holder(borrow)`, for the borrows that it gives a holder: a
+    /// place and the version of its lifetime projection.
+    pub(crate) fn held_borrow_moves_from(
+        &self,
+        nodes: &[LocalNode<'tcx>],
+        holder: impl Fn(
+            &BorrowEdge<'tcx>,
+        ) -> Option<(MaybeLabelledPlace<'tcx>, Option<LifetimeProjectionLabel>)>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Vec<BorrowPcgAction<'tcx>> {
+        nodes
+            .iter()
+            .flat_map(|node| self.edges_blocked_by(*node, ctxt))
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
+                    return None;
+                };
+                if !borrow.is_mut() {
+                    return None;
+                }
+                borrow.holder()?;
+                let (holder, label) = holder(borrow)?;
+                let moved = borrow.held_by(holder, label);
+                Some(BorrowPcgAction::replace_edge(
+                    edge.to_owned_edge(),
+                    BorrowPcgEdge::new(moved.into(), edge.conditions.clone()),
+                    "move a held borrow to the lifetime projection that holds its reference",
+                ))
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn coupled_edges(&self) -> HashSet<Conditioned<PcgCoupledEdgeKind<'tcx>>> {
         self.edges
