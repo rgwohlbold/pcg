@@ -422,7 +422,16 @@ impl<'tcx> BorrowsGraph<'tcx> {
                 if !borrow.is_mut() {
                     return None;
                 }
-                borrow.holder()?;
+                // A reference behind a dereference of the place is not part of
+                // the place's own value.
+                if borrow.holder().is_none()
+                    && matches!(
+                        borrow.assigned_ref().place().projection.last(),
+                        None | Some(mir::ProjectionElem::Deref)
+                    )
+                {
+                    return None;
+                }
                 let (holder, label) = holder(borrow)?;
                 let moved = borrow.held_by(holder, label);
                 Some(BorrowPcgAction::replace_edge(

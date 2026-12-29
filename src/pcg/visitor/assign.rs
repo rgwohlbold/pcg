@@ -4,7 +4,8 @@ use crate::{
     borrow_pcg::{
         GeneralizedLifetime,
         action::PermissionSemantics,
-        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
+        borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
             aggregate::AggregateEdge,
             borrow_flow::{
@@ -14,10 +15,10 @@ use crate::{
             delegation::DelegationEdge,
             kind::BorrowPcgEdgeKind,
         },
-        edge_data::LabelNodePredicate,
+        edge_data::{EdgeData, LabelNodePredicate},
         region_projection::{
-            HasTy, LifetimeProjection, PcgLifetimeProjectionBase, PcgLifetimeProjectionLike,
-            PlaceOrConst,
+            HasTy, LifetimeProjection, LocalLifetimeProjection, PcgLifetimeProjectionBase,
+            PcgLifetimeProjectionLike, PlaceOrConst,
         },
     },
     pcg::{
@@ -36,7 +37,8 @@ use crate::{
 };
 
 use crate::utils::{
-    AnalysisLocation, DataflowCtxt, SnapshotLocation, maybe_old::MaybeLabelledPlace,
+    AnalysisLocation, DataflowCtxt, SnapshotLocation, data_structures::HashSet,
+    maybe_old::MaybeLabelledPlace,
 };
 
 use super::{PcgError, PcgUnsupportedError};
@@ -77,6 +79,9 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
         rvalue: &Rvalue<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
+        // The borrows assigned to `target` name its lifetimes as the place it is
+        // a part of does, whose lifetime projection holds them after a collapse.
+        let target = target.with_inherent_region(ctxt);
 
         // If `target` is a reference, then the dereferenced place technically
         // still retains its capabilities. However, because we currently only
@@ -366,6 +371,23 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             let moved_projection =
                 LifetimeProjection::new(labelled, GeneralizedLifetime::from(*region), None, ctxt)
                     .map(PcgLifetimeProjectionLike::to_pcg_lifetime_projection);
+            // A place whose projection holds more than borrows, e.g. what the
+            // caller lent through another field, passes all of it on together:
+            // the borrow stays with the moved place, whose projection keeps
+            // flowing into the new one.
+            if holder.is_none()
+                && assigned != into
+                && borrow.holder().is_some()
+                && let Some(moved_node) = LifetimeProjection::new(
+                    labelled,
+                    GeneralizedLifetime::from(*region),
+                    None,
+                    ctxt,
+                )
+                && self.holds_more_than_borrows(moved_node)
+            {
+                continue;
+            }
             let passed_on = |source: &LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>| {
                 *source == old_projection || Some(*source) == moved_projection
             };
@@ -423,6 +445,46 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             )?;
         }
         Ok(())
+    }
+
+    /// Whether `node` holds anything but the referents of mutable borrows, e.g.
+    /// what the caller lent through a field. What an earlier version or a
+    /// part that was joined into `node` holds, `node` holds too.
+    fn holds_more_than_borrows(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
+        let ctxt = self.ctxt.bc_ctxt();
+        let graph = self.pcg.borrows_graph();
+        let mut todo: Vec<LocalNode<'tcx>> = vec![PcgNode::LifetimeProjection(node)];
+        let mut seen = HashSet::default();
+        while let Some(node) = todo.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for edge in graph.edges_blocked_by(node, ctxt) {
+                match edge.kind {
+                    BorrowPcgEdgeKind::Borrow(borrow) if borrow.is_mut() => {}
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if matches!(flow.kind(), BorrowFlowEdgeKind::Future(_)) =>
+                    {
+                        todo.extend(
+                            edge.kind
+                                .blocked_nodes(ctxt)
+                                .filter_map(|n| n.as_local_node()),
+                        );
+                    }
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(_),
+                    ) => {
+                        todo.extend(
+                            edge.kind
+                                .blocked_nodes(ctxt)
+                                .filter_map(|n| n.as_local_node()),
+                        );
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        false
     }
 
     fn assignment_projections(
