@@ -382,6 +382,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 }
             }
         }
+        if semantics == PermissionSemantics::Return
+            && !self
+                .pcg
+                .borrows_graph()
+                .removal_returns_to_base(edge.kind(), self.ctxt.bc_ctxt())
+        {
+            semantics = PermissionSemantics::Ignore;
+        }
         self.record_and_apply_action(
             BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
         )?;

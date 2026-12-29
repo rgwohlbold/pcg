@@ -13,7 +13,7 @@ use crate::{
         GeneralizedLifetime,
         edge_data::{LabelEdgeLifetimeProjections, LabelNodePredicate, NodeReplacement},
         has_pcs_elem::LabelLifetimeProjectionResult,
-        region_projection::{LifetimeProjection, LifetimeProjectionLabel},
+        region_projection::{LifetimeProjection, LifetimeProjectionLabel, LocalLifetimeProjection},
         validity_conditions::ValidityConditionOps,
     },
     coupling::PcgCoupledEdgeKind,
@@ -47,7 +47,9 @@ use super::{
 use crate::borrow_pcg::{
     action::{BorrowPcgActionKind, PermissionSemantics},
     borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
-    edge::{abstraction::AbstractionEdge, kind::BorrowPcgEdgeKind},
+    edge::{
+        abstraction::AbstractionEdge, borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
+    },
 };
 
 use crate::{
@@ -341,6 +343,63 @@ impl<'tcx> BorrowsGraph<'tcx> {
             }
             _ => vec![],
         }
+    }
+
+    /// Whether removing the edge of an `expansion` gives its base the contents
+    /// of the parts back. An earlier version of a lifetime projection gets them
+    /// only if they are to go back to a call or a loop (see
+    /// `holds_output_of_abstraction`). Otherwise the parts passed them on to
+    /// the later versions of the projection, or give them back themselves.
+    pub(crate) fn removal_returns_to_base(
+        &self,
+        expansion: &BorrowPcgEdgeKind<'tcx>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> bool {
+        match expansion {
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(data)) => {
+                data.base.label().is_none() || self.holds_output_of_abstraction(data.base, ctxt)
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether `node` holds contents that a call or a loop put into it or into
+    /// a node that it was moved or expanded from. Such contents go back to the
+    /// call or the loop when its edge is removed. An edge from an earlier
+    /// version of `node`'s place is not followed, since the contents may have
+    /// changed in between.
+    fn holds_output_of_abstraction(
+        &self,
+        node: LocalLifetimeProjection<'tcx>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> bool {
+        let mut seen = HashSet::default();
+        let mut todo = vec![PcgNode::LifetimeProjection(node)];
+        while let Some(node) = todo.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for edge in self.edges_blocked_by(node, ctxt) {
+                match edge.kind() {
+                    BorrowPcgEdgeKind::Abstraction(_) | BorrowPcgEdgeKind::Coupled(_) => {
+                        return true;
+                    }
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => {
+                        todo.push(expansion.base());
+                    }
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_)) =>
+                    {
+                        todo.extend(
+                            edge.blocked_nodes(ctxt)
+                                .filter_map(|source| source.try_to_local_node(ctxt)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// For a mutable borrow whose reference is stored in a part of the place
