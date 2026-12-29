@@ -442,9 +442,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     }
                 }
             }
-            _ => self.weaken_places_with_dead_lifetime_projections(&edge.value)?,
+            _ => {
+                // Weakening a place labels its lifetime projections, so the
+                // expansions down to them are removed first.
+                self.remove_expansions_to_stored_reference(&expansions, context)?;
+                self.weaken_places_with_dead_lifetime_projections(&edge.value)?;
+            }
         }
-        self.remove_expansions_to_stored_reference(&expansions, context)
+        Ok(())
     }
 
     /// Removes `expansions`, added to give back a borrow by the reference
