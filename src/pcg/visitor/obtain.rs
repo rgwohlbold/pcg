@@ -913,10 +913,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             tracing::debug!(
                 "labeling and removing capabilities for deref projections of postfix places"
             );
-            // Before the write label below, which can split a node of the
-            // place in two names and so cut the chain to what is owed.
-            let owed = (obtain_type == ObtainType::ForStorageDead)
-                .then(|| self.owed_lifetime_projections());
             self.record_and_apply_action(
                 BorrowPcgAction::label_place_and_update_related_capabilities(
                     place,
@@ -928,18 +924,18 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             let mut predicate = vec![
                 LabelNodePredicate::PlaceEquals(place),
                 LabelNodePredicate::InSourceNodes,
-                LabelNodePredicate::from_expansion_or_borrow_edge(),
             ];
-            // A place whose storage ends is not written, so nothing new flows
-            // out of its future nodes: what flows into them from its
-            // borrowers still flows on, and they stay future on both sides
-            // of their future edges. Its other source nodes, such as an
-            // argument's projections after a call, still become current,
-            // unless they hold what the caller is still owed and it flows
-            // into an argument's referent, e.g. what the call stored in `*x`
-            // for `_4 = &mut *x`: the call then stays until the return, where
-            // the caller gets it back.
+            // A write to a place only updates what flows into an enclosing
+            // place's future node (`FromExpansion`): overwriting a borrower
+            // replaces its reference, so its old `FromBorrow` edge must stay
+            // on the labelled place and not attach the new value to the old
+            // lender. A place whose storage ends is not written, so its future
+            // nodes stay future on both sides of their future edges, while its
+            // other source nodes (such as an argument's post-call projections)
+            // still become current unless they hold what the caller is still
+            // owed and it flows into an argument's referent.
             if obtain_type == ObtainType::ForStorageDead {
+                predicate.push(LabelNodePredicate::from_expansion_or_borrow_edge());
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
                         LifetimeProjectionLabel::Future,
@@ -959,7 +955,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                             })
                         })
                 };
-                let owed = owed.unwrap();
+                let owed = self.owed_lifetime_projections();
                 predicate.push(
                     LabelNodePredicate::Or(
                         owed.iter()
@@ -970,6 +966,8 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     )
                     .not(),
                 );
+            } else {
+                predicate.push(LabelNodePredicate::from_expansion_edge());
             }
             self.record_and_apply_action(
                 BorrowPcgAction::label_lifetime_projection(
