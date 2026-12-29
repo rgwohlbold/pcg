@@ -214,6 +214,14 @@ impl<P: Copy> LabelNodePredicate<'_, P> {
         Self::Not(Box::new(self))
     }
 
+    /// Matches future edges from the targets of an expansion into a future
+    /// node.
+    pub(crate) fn from_expansion_edge() -> Self {
+        Self::EdgeType(BorrowPcgEdgeType::BorrowFlow {
+            future_edge_kind: Some(FutureEdgeKind::FromExpansion),
+        })
+    }
+
     /// Matches future edges from the targets of an expansion or a borrow into
     /// a future node.
     pub(crate) fn from_expansion_or_borrow_edge() -> Self {

@@ -243,7 +243,7 @@ impl LabelPlaceReason {
                 LabelNodePredicate::not(LabelNodePredicate::And(vec![
                     LabelNodePredicate::PlaceEquals(place),
                     LabelNodePredicate::InSourceNodes,
-                    LabelNodePredicate::from_expansion_or_borrow_edge(),
+                    LabelNodePredicate::from_expansion_edge(),
                 ])),
             ]),
             LabelPlaceReason::Collapse => LabelNodePredicate::PlaceEquals(place),

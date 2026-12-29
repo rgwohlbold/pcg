@@ -943,20 +943,25 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             let mut predicate = vec![
                 LabelNodePredicate::PlaceEquals(place),
                 LabelNodePredicate::InSourceNodes,
-                LabelNodePredicate::from_expansion_or_borrow_edge(),
             ];
-            // A place whose storage ends is not written, so nothing new flows
-            // out of its future nodes: what flows into them from its
-            // borrowers still flows on, and they stay future on both sides
-            // of their future edges. Its other source nodes, such as an
-            // argument's projections after a call, still become current.
+            // A write to a place only updates what flows into an enclosing
+            // place's future node (`FromExpansion`): overwriting a borrower
+            // replaces its reference, so its old `FromBorrow` edge must stay
+            // on the labelled place and not attach the new value to the old
+            // lender. A place whose storage ends is not written, so its future
+            // nodes stay future on both sides of their future edges, while its
+            // other source nodes (such as an argument's post-call projections)
+            // still become current.
             if obtain_type == ObtainType::ForStorageDead {
+                predicate.push(LabelNodePredicate::from_expansion_or_borrow_edge());
                 predicate.push(
                     LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
                         LifetimeProjectionLabel::Future,
                     ))
                     .not(),
                 );
+            } else {
+                predicate.push(LabelNodePredicate::from_expansion_edge());
             }
             self.record_and_apply_action(
                 BorrowPcgAction::label_lifetime_projection(
