@@ -366,6 +366,16 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         }
     }
 
+    fn has_lp_expansion_of(&self, lp: LocalLifetimeProjection<'tcx>) -> bool {
+        self.edges.keys().any(|kind| {
+            matches!(
+                kind,
+                BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp))
+                    if exp.base == lp
+            )
+        })
+    }
+
     pub(crate) fn update_held_for_add_edge<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
         &mut self,
         edge: &BorrowPcgEdge<'tcx>,
@@ -376,7 +386,9 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         let vc = edge.conditions();
         match edge.kind() {
             BorrowPcgEdgeKind::Borrow(borrow) => {
-                self.insert_held(borrow.assigned_lifetime_projection(ctxt), vc.clone(), ctxt);
+                if borrow.is_mut() {
+                    self.insert_held(borrow.assigned_lifetime_projection(ctxt), vc.clone(), ctxt);
+                }
             }
             BorrowPcgEdgeKind::BorrowFlow(flow) => match flow.kind() {
                 BorrowFlowEdgeKind::InitialBorrows => {
@@ -385,10 +397,13 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 BorrowFlowEdgeKind::BorrowOutlives {
                     regions_equal: true,
                 } => {
-                    if let Some(src) = to_local_lp(flow.long()) {
-                        self.remove_held(src);
+                    // Shared borrows do not take exclusive permissions from the lender.
+                    if !is_behind_shared_ref(flow.short(), ctxt) {
+                        if let Some(src) = to_local_lp(flow.long()) {
+                            self.remove_held(src);
+                        }
+                        self.insert_held(flow.short(), vc.clone(), ctxt);
                     }
-                    self.insert_held(flow.short(), vc.clone(), ctxt);
                 }
                 kind if kind.is_future_from_borrow() && !flow.short().is_future() => {
                     if let Some(src) = to_local_lp(flow.long()) {
@@ -407,7 +422,9 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 _ => {}
             },
             BorrowPcgEdgeKind::Deref(deref) => {
-                self.remove_held(deref.blocked_lifetime_projection);
+                if !is_behind_shared_ref(deref.blocked_lifetime_projection, ctxt) {
+                    self.remove_held(deref.blocked_lifetime_projection);
+                }
             }
             BorrowPcgEdgeKind::Coupled(_) | BorrowPcgEdgeKind::Abstraction(_) => {
                 for node in edge.kind().blocked_nodes(ctxt) {
@@ -450,7 +467,15 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 }
             }
             BorrowPcgEdgeKind::Deref(deref) => {
-                self.insert_held(deref.blocked_lifetime_projection, vc.clone(), ctxt);
+                // If the dereferenced reference's lifetime also appears in its
+                // referent (e.g. `&'a mut T<'a>`), the projection was unfolded
+                // by a `LifetimeProjection` expansion and returns via folding
+                // that expansion or `FromExpansion`, not via `Deref` removal.
+                if !is_behind_shared_ref(deref.blocked_lifetime_projection, ctxt)
+                    && !self.has_lp_expansion_of(deref.blocked_lifetime_projection)
+                {
+                    self.insert_held(deref.blocked_lifetime_projection, vc.clone(), ctxt);
+                }
             }
             BorrowPcgEdgeKind::Coupled(_) | BorrowPcgEdgeKind::Abstraction(_) => {
                 for node in edge.kind().blocked_by_nodes(ctxt) {
@@ -481,4 +506,12 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
             | BorrowPcgEdgeKind::RawPtrDeref(_) => {}
         }
     }
+}
+
+fn is_behind_shared_ref<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx>>(
+    lp: LocalLifetimeProjection<'tcx>,
+    ctxt: Ctxt,
+) -> bool {
+    let place = lp.base().place();
+    place.is_shared_ref(ctxt) || place.projects_shared_ref(ctxt)
 }

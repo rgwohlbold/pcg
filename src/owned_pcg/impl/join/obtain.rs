@@ -1,6 +1,11 @@
 use crate::{
-    action::PcgAction,
-    borrow_pcg::state::{BorrowStateMutRef, BorrowsStateLike},
+    action::{BorrowPcgAction, PcgAction},
+    borrow_pcg::{
+        action::BorrowPcgActionKind,
+        borrow_pcg_expansion::BorrowPcgExpansion,
+        edge::kind::BorrowPcgEdgeKind,
+        state::{BorrowStateMutRef, BorrowsStateLike},
+    },
     error::PcgError,
     owned_pcg::{LocalExpansions, RepackOp, join::data::JoinOwnedData},
     pcg::{
@@ -32,16 +37,14 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
     fn apply_action(&mut self, action: PcgAction<'tcx>) -> Result<(), PcgError> {
         match action {
             PcgAction::Borrow(mut action) => {
-                if let crate::borrow_pcg::action::BorrowPcgActionKind::RemoveEdge { edge } =
-                    &action.kind
-                {
+                if let BorrowPcgActionKind::RemoveEdge { edge } = &action.kind {
                     if self
                         .data
                         .borrows
                         .graph()
                         .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
                     {
-                        let mut fold = crate::action::BorrowPcgAction::fold_lifetime_projection(
+                        let mut fold = BorrowPcgAction::fold_lifetime_projection(
                             edge.clone(),
                             "join: fold lifetime projection",
                         );
@@ -56,7 +59,7 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
                         .graph()
                         .should_unfold_on_remove(edge.kind())
                     {
-                        let mut unfold = crate::action::BorrowPcgAction::unfold_lifetime_projection(
+                        let mut unfold = BorrowPcgAction::unfold_lifetime_projection(
                             edge.clone(),
                             "join: unfold lifetime projection",
                         );
@@ -82,32 +85,27 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
                         .borrows
                         .apply_action(&mut action, self.data.capabilities, self.ctxt);
                 if result.changed
-                    && let crate::borrow_pcg::action::BorrowPcgActionKind::AddEdge { edge } =
-                        &action.kind
+                    && let BorrowPcgActionKind::AddEdge { edge } = &action.kind
                 {
                     match edge.kind() {
-                        crate::borrow_pcg::edge::kind::BorrowPcgEdgeKind::BorrowPcgExpansion(
-                            crate::borrow_pcg::borrow_pcg_expansion::BorrowPcgExpansion::LifetimeProjection(exp),
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(exp),
                         ) if !exp.base.is_future() => {
-                            let mut unfold =
-                                crate::action::BorrowPcgAction::unfold_lifetime_projection(
-                                    edge.clone(),
-                                    "join: unfold lifetime projection",
-                                );
+                            let mut unfold = BorrowPcgAction::unfold_lifetime_projection(
+                                edge.clone(),
+                                "join: unfold lifetime projection",
+                            );
                             self.data.borrows.apply_action(
                                 &mut unfold,
                                 self.data.capabilities,
                                 self.ctxt,
                             );
                         }
-                        crate::borrow_pcg::edge::kind::BorrowPcgEdgeKind::Aggregate(agg)
-                            if !agg.target().is_future() =>
-                        {
-                            let mut fold =
-                                crate::action::BorrowPcgAction::fold_lifetime_projection(
-                                    edge.clone(),
-                                    "join: fold lifetime projection",
-                                );
+                        BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                            let mut fold = BorrowPcgAction::fold_lifetime_projection(
+                                edge.clone(),
+                                "join: fold lifetime projection",
+                            );
                             self.data.borrows.apply_action(
                                 &mut fold,
                                 self.data.capabilities,
