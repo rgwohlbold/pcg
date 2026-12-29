@@ -69,7 +69,11 @@ impl<'tcx> Visitor<'tcx> for TransferFunction<'_, 'tcx> {
 
 impl<'tcx> GenKill<Place<'tcx>> for PlaceLivenessDomain<'tcx> {
     fn gen_(&mut self, elem: Place<'tcx>) {
-        self.places.retain(|p| !p.conflicts_with(elem));
+        // If a place that contains `elem` is live, all of it stays live.
+        if self.places.iter().any(|p| p.is_prefix_of(elem)) {
+            return;
+        }
+        self.places.retain(|p| !elem.is_prefix_of(*p));
         self.places.insert(elem);
     }
 

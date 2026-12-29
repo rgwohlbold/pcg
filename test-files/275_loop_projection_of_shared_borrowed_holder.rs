@@ -1,7 +1,10 @@
-// `this` has only read capability at the loop head, yet the loop writes
-// `*this.0`, so `this↓'?5` must be reported at `E`, not capped to `R`.
+// `_r` borrows all of `this`, so `this` is live at the loop head although
+// `this.1` is read before that. The loop writes `*this.0`, so it needs `this`
+// at `E` at its head and must report `this↓'?5` at `E`. The write expands
+// `this`, which is collapsed again before the next iteration.
 fn f(this: (&mut u8, u8)) {
-    // PCG: bb1[0] pre_operands: this: R
+    // PCG: bb1[0] pre_operands: this: E
+    // ~PCG: bb2 -> bb1: unpack this with capability R
     // PCG: bb1 loop invariant: this: R
     // PCG: bb1 loop invariant: this↓'?5: E
     // ~PCG: bb1 loop invariant: this↓'?5: R
