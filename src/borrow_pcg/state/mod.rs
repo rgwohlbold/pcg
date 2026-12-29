@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     borrow_pcg_edge::{BlockedNode, BorrowPcgEdge, BorrowPcgEdgeRef},
-    graph::BorrowsGraph,
+    graph::{BorrowsGraph, held::HeldEdgeUpdate},
     validity_conditions::{PathCondition, ValidityConditions},
 };
 use crate::{
@@ -268,7 +268,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
         EdgeKind: EdgeData<'tcx, Ctxt, P>
             + LabelEdgePlaces<'tcx, Ctxt, P>
             + LabelEdgeLifetimeProjections<'tcx, Ctxt, P>
-            + super::graph::held::HeldEdgeUpdate<'tcx, Ctxt, P, VC>
+            + HeldEdgeUpdate<'tcx, Ctxt, P, VC>
             + DisplayWithCtxt<Ctxt>
             + Clone
             + Eq

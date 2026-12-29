@@ -15,7 +15,7 @@ use crate::{
         },
         validity_conditions::{ValidityConditionOps, ValidityConditions},
     },
-    pcg::{PcgNode, PcgNodeLike},
+    pcg::PcgNode,
     utils::{
         DebugCtxt, HasCompilerCtxt, Place,
         data_structures::{HashMap, HashSet},
@@ -136,83 +136,37 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
 
 impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     /// Whether removing `edge` should fold its lifetime-projection expansion
-    /// parts back into its base: all parts must still be held, the base must
-    /// not already be held (and not `Future`), and an earlier-version base is
-    /// only folded when an upstream call, loop, or `InitialBorrows` demands it.
-    pub(crate) fn should_fold_on_remove<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
-        &self,
-        edge: &BorrowPcgEdgeKind<'tcx>,
-        ctxt: Ctxt,
-    ) -> bool
-    where
-        'tcx: 'a,
-    {
+    /// parts back into its base: all parts must still be held and the base must
+    /// not already be held (or `Future`).
+    pub(crate) fn should_fold_on_remove(&self, edge: &BorrowPcgEdgeKind<'tcx>) -> bool {
         let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp)) =
             edge
         else {
             return false;
         };
-        if exp.base.is_future() || self.is_held(exp.base) {
-            return false;
-        }
-        if !exp.expansion().iter().all(|part| self.is_held(*part)) {
-            return false;
-        }
-        exp.base.label().is_none() || self.is_demanded_by_abstraction(exp.base, ctxt)
+        !exp.base.is_future()
+            && !self.is_held(exp.base)
+            && exp.expansion().iter().all(|part| self.is_held(*part))
     }
 
-    /// Whether `node` holds contents demanded by an upstream call (`Coupled`),
-    /// loop (`Abstraction`), or caller (`InitialBorrows`), following expansions
-    /// and assignments.
-    fn is_demanded_by_abstraction<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
-        &self,
-        node: LocalLifetimeProjection<'tcx>,
-        ctxt: Ctxt,
-    ) -> bool
-    where
-        'tcx: 'a,
-    {
-        let mut seen = HashSet::default();
-        let mut todo = vec![PcgNode::LifetimeProjection(node)];
-        while let Some(node) = todo.pop() {
-            if !seen.insert(node) {
-                continue;
-            }
-            for edge in self.edges_blocked_by(node, ctxt) {
-                match edge.kind() {
-                    BorrowPcgEdgeKind::Abstraction(_) | BorrowPcgEdgeKind::Coupled(_) => {
-                        return true;
-                    }
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if matches!(flow.kind(), BorrowFlowEdgeKind::InitialBorrows) =>
-                    {
-                        return true;
-                    }
-                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => {
-                        todo.push(expansion.base());
-                    }
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_)) =>
-                    {
-                        todo.extend(
-                            edge.blocked_nodes(ctxt)
-                                .filter_map(|source| source.try_to_local_node(ctxt)),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
-
-    /// Whether removing `edge` should unfold an aggregate's target lifetime
-    /// projection back into its operand sources because the target is still held.
+    /// Whether removing `edge` should unfold a lifetime projection back into
+    /// its source(s) because the target/short projection is still held.
     pub(crate) fn should_unfold_on_remove(&self, edge: &BorrowPcgEdgeKind<'tcx>) -> bool {
-        matches!(
-            edge,
-            BorrowPcgEdgeKind::Aggregate(aggregate) if self.is_held(aggregate.target())
-        )
+        match edge {
+            BorrowPcgEdgeKind::Aggregate(aggregate) => self.is_held(aggregate.target()),
+            BorrowPcgEdgeKind::BorrowFlow(flow)
+                if matches!(
+                    flow.kind(),
+                    BorrowFlowEdgeKind::BorrowOutlives {
+                        regions_equal: true
+                    }
+                ) =>
+            {
+                self.is_held(flow.short())
+                    && to_local_lp(flow.long()).is_some_and(|src| !self.is_held(src))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn merge_held<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx>>(
@@ -362,18 +316,21 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                     }
                 }
             }
+            BorrowPcgEdgeKind::BorrowFlow(flow)
+                if matches!(
+                    flow.kind(),
+                    BorrowFlowEdgeKind::BorrowOutlives {
+                        regions_equal: true
+                    }
+                ) =>
+            {
+                self.remove_held(flow.short());
+                if let Some(src) = to_local_lp(flow.long()) {
+                    self.insert_held(src, vc.clone(), ctxt);
+                }
+            }
             _ => {}
         }
-    }
-
-    fn has_lp_expansion_of(&self, lp: LocalLifetimeProjection<'tcx>) -> bool {
-        self.edges.keys().any(|kind| {
-            matches!(
-                kind,
-                BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp))
-                    if exp.base == lp
-            )
-        })
     }
 
     pub(crate) fn update_held_for_add_edge<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
@@ -468,11 +425,18 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
             }
             BorrowPcgEdgeKind::Deref(deref) => {
                 // If the dereferenced reference's lifetime also appears in its
-                // referent (e.g. `&'a mut T<'a>`), the projection was unfolded
+                // referent (e.g. `&'a mut T<'a>`), the projection is unfolded
                 // by a `LifetimeProjection` expansion and returns via folding
                 // that expansion or `FromExpansion`, not via `Deref` removal.
+                let deref_region = deref.blocked_lifetime_projection.region(ctxt);
+                let referent_has_region = deref
+                    .deref_place()
+                    .place()
+                    .generalized_lifetimes(ctxt)
+                    .raw
+                    .contains(&deref_region);
                 if !is_behind_shared_ref(deref.blocked_lifetime_projection, ctxt)
-                    && !self.has_lp_expansion_of(deref.blocked_lifetime_projection)
+                    && !referent_has_region
                 {
                     self.insert_held(deref.blocked_lifetime_projection, vc.clone(), ctxt);
                 }

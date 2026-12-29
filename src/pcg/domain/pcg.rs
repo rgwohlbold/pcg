@@ -442,11 +442,7 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                     },
                     ctxt,
                 ) {
-                    if slf
-                        .borrow
-                        .graph
-                        .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
-                    {
+                    if slf.borrow.graph.should_fold_on_remove(edge.kind()) {
                         slf.borrow.graph.update_held_for_fold_lp(
                             edge.kind(),
                             edge.conditions(),
@@ -493,11 +489,7 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 },
                 ctxt,
             ) {
-                if slf
-                    .borrow
-                    .graph
-                    .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
-                {
+                if slf.borrow.graph.should_fold_on_remove(edge.kind()) {
                     slf.borrow
                         .graph
                         .update_held_for_fold_lp(edge.kind(), edge.conditions(), ctxt);

@@ -295,8 +295,9 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 )))?;
                 for rp in place.lifetime_projections(ctxt) {
                     let rest = match pe.guide() {
-                        Some(guide) if guide.is_partial() => self
-                            .remove_partial_lifetime_projection_expansion(rp.into(), guide, ctxt)?,
+                        Some(guide) if guide.is_partial() => {
+                            self.remove_partial_lifetime_projection_expansion(rp.into(), guide)?
+                        }
                         _ => None,
                     };
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
@@ -543,7 +544,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             if self
                 .borrows_state()
                 .graph
-                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                .should_fold_on_remove(edge.kind())
             {
                 self.apply_action(
                     BorrowPcgAction::fold_lifetime_projection(
@@ -565,13 +566,10 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
     /// contents were overwritten, which is kept until the place's expansion is
     /// collapsed. Returns the expansion's base if it is labelled: `rp`'s
     /// contents before the write, which hold the rest of the place.
-    fn remove_partial_lifetime_projection_expansion<
-        Ctxt: HasBorrowCheckerCtxt<'a, 'tcx> + DebugCtxt,
-    >(
+    fn remove_partial_lifetime_projection_expansion(
         &mut self,
         rp: LocalLifetimeProjection<'tcx>,
         guide: RepackGuide,
-        ctxt: Ctxt,
     ) -> Result<Option<LocalLifetimeProjection<'tcx>>, PcgError> {
         let edges = self
             .borrows_state()
@@ -601,7 +599,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             if self
                 .borrows_state()
                 .graph
-                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                .should_fold_on_remove(edge.kind())
             {
                 self.apply_action(
                     BorrowPcgAction::fold_lifetime_projection(

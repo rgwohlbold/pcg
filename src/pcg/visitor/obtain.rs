@@ -349,12 +349,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 .into(),
             )?;
         }
-        if self
-            .pcg
-            .borrow
-            .graph
-            .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
-        {
+        if self.pcg.borrow.graph.should_fold_on_remove(edge.kind()) {
             self.record_and_apply_action(
                 BorrowPcgAction::fold_lifetime_projection(
                     edge.clone(),
