@@ -835,7 +835,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         became_current: &[LocalLifetimeProjection<'tcx>],
     ) -> Result<(), PcgError> {
         for &current in became_current {
-            let from_exp_sources: HashSet<PcgNode<'tcx>> = self
+            let mut from_exp_sources: HashSet<PcgNode<'tcx>> = self
                 .pcg
                 .borrow
                 .graph()
@@ -854,6 +854,25 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             if from_exp_sources.is_empty() {
                 continue;
             }
+            // An earlier version of a source reaches it through a
+            // `ToFutureSelf` edge; its permissions have moved into `current` too.
+            let earlier_versions: Vec<PcgNode<'tcx>> = self
+                .pcg
+                .borrow
+                .graph()
+                .edges()
+                .filter_map(|edge| match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if flow.kind == BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf)
+                            && from_exp_sources
+                                .contains(&PcgNode::LifetimeProjection(flow.short().into())) =>
+                    {
+                        Some(PcgNode::LifetimeProjection(flow.long()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            from_exp_sources.extend(earlier_versions);
             let to_retire: Vec<BorrowPcgEdge<'tcx>> = self
                 .pcg
                 .borrow
