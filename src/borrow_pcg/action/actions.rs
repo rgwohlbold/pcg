@@ -38,8 +38,8 @@ impl<'tcx> BorrowPcgActions<'tcx> {
         self.0
             .iter()
             .filter_map(|action| match action.kind() {
-                BorrowPcgActionKind::RemoveEdge { edge, semantics } => {
-                    Some(BorrowPcgUnblockAction::new(edge.clone(), *semantics))
+                BorrowPcgActionKind::RemoveEdge { edge } => {
+                    Some(BorrowPcgUnblockAction::new(edge.clone()))
                 }
                 _ => None,
             })

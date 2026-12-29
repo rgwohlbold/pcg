@@ -1,6 +1,7 @@
 //! Defines the Borrow PCG Graph
 pub(crate) mod aliases;
 pub(crate) mod frozen;
+pub(crate) mod held;
 pub(crate) mod join;
 pub(crate) mod loop_abstraction;
 pub(crate) mod materialize;
@@ -45,11 +46,9 @@ use super::{
     validity_conditions::ValidityConditions,
 };
 use crate::borrow_pcg::{
-    action::{BorrowPcgActionKind, PermissionSemantics},
+    action::BorrowPcgActionKind,
     borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
-    edge::{
-        abstraction::AbstractionEdge, borrow_flow::BorrowFlowEdgeKind, kind::BorrowPcgEdgeKind,
-    },
+    edge::{abstraction::AbstractionEdge, kind::BorrowPcgEdgeKind},
 };
 
 use crate::{
@@ -61,6 +60,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct BorrowsGraph<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC = ValidityConditions> {
     pub(crate) edges: HashMap<EdgeKind, VC>,
+    pub(crate) held: HashMap<LocalLifetimeProjection<'tcx>, VC>,
     _marker: PhantomData<&'tcx ()>,
 }
 
@@ -68,6 +68,7 @@ impl<EdgeKind, VC> Default for BorrowsGraph<'_, EdgeKind, VC> {
     fn default() -> Self {
         Self {
             edges: HashMap::default(),
+            held: HashMap::default(),
             _marker: PhantomData,
         }
     }
@@ -321,10 +322,7 @@ impl<'tcx> BorrowsGraph<'tcx> {
                     ctxt,
                 )
             }
-            BorrowPcgActionKind::RemoveEdge {
-                edge,
-                semantics: PermissionSemantics::Return,
-            } => {
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => {
                 let BorrowPcgEdgeKind::BorrowPcgExpansion(
                     expansion @ BorrowPcgExpansion::LifetimeProjection(projection_expansion),
                 ) = edge.kind()
@@ -343,69 +341,6 @@ impl<'tcx> BorrowsGraph<'tcx> {
             }
             _ => vec![],
         }
-    }
-
-    /// Whether removing the edge of an `expansion` gives its base the contents
-    /// of the parts back. An earlier version of a lifetime projection gets them
-    /// only if it has not been superseded by a future version becoming current
-    /// and its contents are to go back to a call or a loop (see
-    /// `holds_output_of_abstraction`).
-    pub(crate) fn removal_returns_to_base(
-        &self,
-        expansion: &BorrowPcgEdgeKind<'tcx>,
-        ctxt: CompilerCtxt<'_, 'tcx>,
-    ) -> bool {
-        match expansion {
-            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(data)) => {
-                data.base.label().is_none()
-                    || (!data.superseded && self.holds_output_of_abstraction(data.base, ctxt))
-            }
-            _ => true,
-        }
-    }
-
-    /// Whether `node` holds contents that a call, a loop, or the caller
-    /// (`InitialBorrows`) put into it or into a node that it was moved or
-    /// expanded from. Such contents go back to that abstraction when its edge
-    /// is removed (or at return). An edge from an earlier version of `node`'s
-    /// place is not followed, since the contents may have changed in between.
-    fn holds_output_of_abstraction(
-        &self,
-        node: LocalLifetimeProjection<'tcx>,
-        ctxt: CompilerCtxt<'_, 'tcx>,
-    ) -> bool {
-        let mut seen = HashSet::default();
-        let mut todo = vec![PcgNode::LifetimeProjection(node)];
-        while let Some(node) = todo.pop() {
-            if !seen.insert(node) {
-                continue;
-            }
-            for edge in self.edges_blocked_by(node, ctxt) {
-                match edge.kind() {
-                    BorrowPcgEdgeKind::Abstraction(_) | BorrowPcgEdgeKind::Coupled(_) => {
-                        return true;
-                    }
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if matches!(flow.kind(), BorrowFlowEdgeKind::InitialBorrows) =>
-                    {
-                        return true;
-                    }
-                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => {
-                        todo.push(expansion.base());
-                    }
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_)) =>
-                    {
-                        todo.extend(
-                            edge.blocked_nodes(ctxt)
-                                .filter_map(|source| source.try_to_local_node(ctxt)),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
     }
 
     /// For a mutable borrow whose reference is stored in a part of the place
@@ -460,7 +395,6 @@ impl<'tcx> BorrowsGraph<'tcx> {
                     base: node,
                     expansion: parts,
                     guide: place_expansion.guide(),
-                    superseded: false,
                 })
                 .into(),
                 conditions.clone(),
@@ -578,6 +512,7 @@ impl<'tcx> BorrowsGraph<'tcx> {
         );
         BorrowsGraph {
             edges,
+            held: self.held.clone(),
             _marker: PhantomData,
         }
     }

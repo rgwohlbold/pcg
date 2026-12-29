@@ -1,5 +1,4 @@
 //! Data structures and algorithms related to [`UnblockGraph`].
-use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::pcg::PcgNode;
@@ -45,23 +44,31 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
 /// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    /// Removes the edge, with what that does with permissions.
-    RemoveEdge(Edge, PermissionSemantics),
+    /// Removes the edge from the graph.
+    RemoveEdge(Edge),
     /// Adds the edge: the aggregate edge that puts a lifetime projection back
     /// together from the nodes of its expansion once the expansion is
     /// removed, as collapsing an owned place does.
     AddEdge(Edge, PhantomData<&'tcx ()>),
+    /// Folds part lifetime projections into a base/target lifetime projection.
+    FoldLifetimeProjection(Edge),
+    /// Unfolds a base/target lifetime projection into its part lifetime
+    /// projections.
+    UnfoldLifetimeProjection(Edge),
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
-    pub fn new(edge: Edge, semantics: PermissionSemantics) -> Self {
-        Self::RemoveEdge(edge, semantics)
+    pub fn new(edge: Edge) -> Self {
+        Self::RemoveEdge(edge)
     }
 
-    /// The edge the action removes or adds.
+    /// The edge the action removes, adds, folds, or unfolds.
     pub fn edge(&self) -> &Edge {
         match self {
-            Self::RemoveEdge(edge, _) | Self::AddEdge(edge, _) => edge,
+            Self::RemoveEdge(edge)
+            | Self::AddEdge(edge, _)
+            | Self::FoldLifetimeProjection(edge)
+            | Self::UnfoldLifetimeProjection(edge) => edge,
         }
     }
 }
@@ -109,20 +116,31 @@ impl<'tcx> UnblockGraph<'tcx> {
                 Self::redirect_held(edge, &mut to_keep, &mut redirected, ctxt)?;
                 // An earlier version gets its permissions back by the
                 // aggregate edge of `reassembly`.
-                let mut semantics =
-                    PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Ignore);
-                if let BorrowPcgEdgeKind::Aggregate(aggregate) = edge.kind() {
-                    // An operand that the removal of an aggregate edge just
-                    // gave its contents back has them, although its place
-                    // is labelled, e.g. a value moved into the result.
-                    if given_back.contains(&aggregate.target()) {
-                        semantics = PermissionSemantics::Return;
+                let mut fold_on_remove = false;
+                let mut unfold_on_remove = false;
+                match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(expansion),
+                    ) => {
+                        if expansion.base.label().is_none() {
+                            fold_on_remove = true;
+                        }
                     }
-                    if semantics == PermissionSemantics::Return {
-                        given_back.extend(aggregate.sources().iter().filter_map(|source| {
-                            Some(source.with_base(source.base().as_local_place()?))
-                        }));
+                    BorrowPcgEdgeKind::Aggregate(aggregate) => {
+                        let target = aggregate.target();
+                        // An operand that the removal of an aggregate edge just
+                        // gave its contents back has them, although its place
+                        // is labelled, e.g. a value moved into the result.
+                        if (target.label().is_none() && target.base().is_current())
+                            || given_back.contains(&target)
+                        {
+                            unfold_on_remove = true;
+                            given_back.extend(aggregate.sources().iter().filter_map(|source| {
+                                Some(source.with_base(source.base().as_local_place()?))
+                            }));
+                        }
                     }
+                    _ => {}
                 }
                 // A borrow whose reference is stored in a part of a place is
                 // given back by the reference, once the place's projection is
@@ -142,26 +160,55 @@ impl<'tcx> UnblockGraph<'tcx> {
                     }
                     _ => (vec![], edge.clone()),
                 };
-                actions.extend(expansions.iter().map(|expansion| {
-                    BorrowPcgUnblockAction::AddEdge(expansion.clone(), PhantomData)
-                }));
-                actions.push(BorrowPcgUnblockAction::new(removed, semantics));
-                actions.extend(expansions.into_iter().rev().map(|expansion| {
-                    BorrowPcgUnblockAction::new(expansion, PermissionSemantics::Ignore)
-                }));
+                for expansion in &expansions {
+                    actions.push(BorrowPcgUnblockAction::AddEdge(
+                        expansion.clone(),
+                        PhantomData,
+                    ));
+                    actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
+                        expansion.clone(),
+                    ));
+                }
+                if fold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(
+                        removed.clone(),
+                    ));
+                } else if unfold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
+                        removed.clone(),
+                    ));
+                }
+                actions.push(BorrowPcgUnblockAction::new(removed));
                 actions.extend(
-                    Self::reassembly(edge)
+                    expansions
                         .into_iter()
-                        .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
-                        .chain(Self::lender_again(edge))
-                        .chain(Self::borrower_again(edge))
-                        .chain(
-                            Self::earlier_version(edge, &all_edges)
-                                .into_iter()
-                                .flatten(),
-                        )
-                        .map(|edge| BorrowPcgUnblockAction::AddEdge(edge, PhantomData)),
+                        .rev()
+                        .map(BorrowPcgUnblockAction::new),
                 );
+                for added in Self::reassembly(edge)
+                    .into_iter()
+                    .chain(Self::reexpansion(edge, &edges, &mut expanded_again))
+                    .chain(Self::lender_again(edge))
+                    .chain(Self::borrower_again(edge))
+                    .chain(
+                        Self::earlier_version(edge, &all_edges)
+                            .into_iter()
+                            .flatten(),
+                    )
+                {
+                    actions.push(BorrowPcgUnblockAction::AddEdge(added.clone(), PhantomData));
+                    match added.kind() {
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(exp),
+                        ) if !exp.base.is_future() => {
+                            actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(added));
+                        }
+                        BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                            actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(added));
+                        }
+                        _ => {}
+                    }
+                }
                 to_keep.remove(edge);
             }
             if to_keep.len() >= edges.len() {
@@ -358,7 +405,6 @@ impl<'tcx> UnblockGraph<'tcx> {
             base: later,
             expansion: parts.clone(),
             guide: None,
-            superseded: false,
         });
         let sources = parts.iter().map(|node| ((*node).into(), None)).collect();
         Some([
@@ -406,7 +452,6 @@ impl<'tcx> UnblockGraph<'tcx> {
                 base: projection,
                 expansion: parts,
                 guide: None,
-                superseded: false,
             })
             .into(),
             edge.conditions().clone(),

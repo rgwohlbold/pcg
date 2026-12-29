@@ -5,17 +5,13 @@ use crate::{
     action::{AppliedAction, BorrowPcgAction, OwnedPcgAction, PcgAction},
     borrow_pcg::{
         self,
-        action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason, PermissionSemantics},
+        action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason},
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
-        edge::{
-            borrow_flow::{BorrowFlowEdgeKind, private::FutureEdgeKind},
-            deref::DerefEdge,
-            kind::BorrowPcgEdgeKind,
-        },
+        edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
         graph::{BorrowsGraph, Conditioned},
-        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
+        region_projection::LifetimeProjectionLabel,
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -283,12 +279,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             let borrow_edge: BorrowPcgEdge<'tcx> =
                 BorrowPcgEdge::new(edge.value.into(), edge.conditions);
             self.apply_action(
-                BorrowPcgAction::remove_edge(
-                    borrow_edge,
-                    PermissionSemantics::Return,
-                    context.to_owned(),
-                )
-                .into(),
+                BorrowPcgAction::remove_edge(borrow_edge, context.to_owned()).into(),
             )?;
         }
         for deref in to_unlabel {
@@ -358,44 +349,30 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 .into(),
             )?;
         }
-        let mut semantics =
-            PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
-        if semantics == PermissionSemantics::Return {
-            // The expansion of a current lifetime projection of a dead place
-            // that no other edge is connected to returns nothing: nothing
-            // takes what the projection holds, and the borrows its parts
-            // block are given back by the parts.
-            if let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
-                expansion,
-            )) = edge.kind()
-                && expansion.base.base().is_current()
-                && self
-                    .ctxt
-                    .bc()
-                    .is_dead(expansion.base.base().into(), self.location())
-            {
-                let base = PcgNode::LifetimeProjection(expansion.base);
-                let graph = self.pcg.borrows_graph();
-                let ctxt = self.ctxt.bc_ctxt();
-                if graph.edges_blocked_by(base, ctxt).next().is_none()
-                    && graph
-                        .edges_blocking(base.into(), ctxt)
-                        .all(|other| other.kind() == edge.kind())
-                {
-                    semantics = PermissionSemantics::Ignore;
-                }
-            }
-        }
-        if semantics == PermissionSemantics::Return
-            && !self
-                .pcg
-                .borrows_graph()
-                .removal_returns_to_base(edge.kind(), self.ctxt.bc_ctxt())
+        if self
+            .pcg
+            .borrow
+            .graph
+            .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
         {
-            semantics = PermissionSemantics::Ignore;
+            self.record_and_apply_action(
+                BorrowPcgAction::fold_lifetime_projection(
+                    edge.clone(),
+                    format!("{context}: fold lifetime projection"),
+                )
+                .into(),
+            )?;
+        } else if self.pcg.borrow.graph.should_unfold_on_remove(edge.kind()) {
+            self.record_and_apply_action(
+                BorrowPcgAction::unfold_lifetime_projection(
+                    edge.clone(),
+                    format!("{context}: unfold lifetime projection"),
+                )
+                .into(),
+            )?;
         }
         self.record_and_apply_action(
-            BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
+            BorrowPcgAction::remove_edge(edge.clone(), context.to_owned()).into(),
         )?;
 
         // This is true iff the expansion is for a place (not a region projection), and changes
@@ -507,7 +484,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             self.record_and_apply_action(
                 BorrowPcgAction::remove_edge(
                     expansion.clone(),
-                    PermissionSemantics::Ignore,
                     format!("{context}: the stored reference gave its borrow back"),
                 )
                 .into(),
@@ -883,6 +859,29 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if !result.changed {
             return Ok(());
         }
+        let post_repack = match &action {
+            PcgAction::Borrow(borrow_action) => match &borrow_action.kind {
+                BorrowPcgActionKind::AddEdge { edge } => match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(exp),
+                    ) if !exp.base.is_future() => {
+                        Some(BorrowPcgAction::unfold_lifetime_projection(
+                            edge.clone(),
+                            "unfold lifetime projection after adding expansion",
+                        ))
+                    }
+                    BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                        Some(BorrowPcgAction::fold_lifetime_projection(
+                            edge.clone(),
+                            "fold lifetime projection after adding aggregate",
+                        ))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            PcgAction::Owned(_) => None,
+        };
         #[cfg(feature = "visualization")]
         let location = self.location();
         #[cfg(feature = "visualization")]
@@ -901,26 +900,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 PcgAction::Borrow(label),
                 ApplyActionResult::changed_no_display(),
             ));
-        }
-        let mut became_current = Vec::new();
-        for applied_action in &applied {
-            if let PcgAction::Borrow(borrow_action) = &applied_action.action {
-                let renamed = match borrow_action.kind() {
-                    BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
-                    BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
-                    _ => &[],
-                };
-                for replacement in renamed {
-                    if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
-                        (replacement.from(), replacement.to())
-                        && from.label() == Some(LifetimeProjectionLabel::Future)
-                        && to.label().is_none()
-                        && let Some(local) = to.base().as_local_place()
-                    {
-                        became_current.push(to.with_base(local));
-                    }
-                }
-            }
         }
         if let Some(actions) = &mut self.actions {
             for applied in applied {
@@ -942,79 +921,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 actions.push(applied);
             }
         }
-        self.mark_superseded_expansions(&became_current);
-        Ok(())
-    }
-
-    /// Marks any earlier-version expansion `base@loc -> parts` where at least
-    /// one part matches (by place and region, ignoring lifetime-projection
-    /// version labels) a source of a `FromExpansion` edge into `current`, a
-    /// projection whose future node just became current. Once any part's
-    /// permissions have moved into `current`, removing the old expansion can
-    /// no longer fold `parts` back into `base@loc`; leaving the edge in the
-    /// graph preserves reachability and liveness, while marking it superseded
-    /// gives its eventual removal `PermissionSemantics::Ignore`.
-    fn mark_superseded_expansions(&mut self, became_current: &[LocalLifetimeProjection<'tcx>]) {
-        for &current in became_current {
-            let from_exp_sources: HashSet<_> = self
-                .pcg
-                .borrow
-                .graph()
-                .edges()
-                .filter_map(|edge| match edge.kind() {
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if flow.kind
-                            == BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion)
-                            && flow.short() == current =>
-                    {
-                        Some(flow.long().with_label(None, self.ctxt))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if from_exp_sources.is_empty() {
-                continue;
-            }
-            let to_mark: Vec<BorrowPcgEdgeKind<'tcx>> = self
-                .pcg
-                .borrow
-                .graph()
-                .edges()
-                .filter(|edge| {
-                    matches!(
-                        edge.kind(),
-                        BorrowPcgEdgeKind::BorrowPcgExpansion(
-                            BorrowPcgExpansion::LifetimeProjection(expansion),
-                        ) if !expansion.superseded
-                            && matches!(
-                                expansion.base().label(),
-                                Some(LifetimeProjectionLabel::Location(_))
-                            )
-                            && expansion.base().with_label(None, self.ctxt) == current
-                            && expansion.expansion().iter().any(|part| {
-                                from_exp_sources
-                                    .contains(&(*part).with_label(None, self.ctxt).into())
-                            })
-                    )
-                })
-                .map(|edge| edge.kind().clone())
-                .collect();
-            for old_kind in to_mark {
-                if let Some(conditions) = self.pcg.borrow.graph.edges.remove(&old_kind) {
-                    let mut new_kind = old_kind;
-                    if let BorrowPcgEdgeKind::BorrowPcgExpansion(
-                        BorrowPcgExpansion::LifetimeProjection(expansion),
-                    ) = &mut new_kind
-                    {
-                        expansion.superseded = true;
-                    }
-                    self.pcg
-                        .borrow
-                        .graph
-                        .insert(BorrowPcgEdge::new(new_kind, conditions), self.ctxt);
-                }
-            }
+        if let Some(repack) = post_repack {
+            self.record_and_apply_action(repack.into())?;
         }
+        Ok(())
     }
     pub(crate) fn phase(&self) -> Option<EvalStmtPhase> {
         match self.prev_snapshot_location {

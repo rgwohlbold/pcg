@@ -3,7 +3,6 @@ use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
         GeneralizedLifetime,
-        action::PermissionSemantics,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -424,11 +423,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     Some(rest) => {
                         BorrowPcgAction::replace_edge(edge, rest, "redirect borrows of moved value")
                     }
-                    None => BorrowPcgAction::remove_edge(
-                        edge,
-                        PermissionSemantics::Ignore,
-                        "redirect borrows of moved value",
-                    ),
+                    None => BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value"),
                 };
                 self.record_and_apply_action(action.into())?;
             }

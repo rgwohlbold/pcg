@@ -359,14 +359,16 @@ where
     {
         self.insert((*place).into(), capability, ctxt);
         if capability == CapabilityKind::Exclusive {
-            borrows
+            let renamed = borrows
                 .graph_mut()
                 .label_lifetime_projections_and_report(
                     &LabelNodePredicate::all_future_postfixes(place),
                     None,
                     ctxt,
                 )
-                .1
+                .1;
+            borrows.graph_mut().rename_held(&renamed, ctxt);
+            renamed
         } else {
             HashSet::default()
         }

@@ -268,6 +268,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
         EdgeKind: EdgeData<'tcx, Ctxt, P>
             + LabelEdgePlaces<'tcx, Ctxt, P>
             + LabelEdgeLifetimeProjections<'tcx, Ctxt, P>
+            + super::graph::held::HeldEdgeUpdate<'tcx, Ctxt, P, VC>
             + DisplayWithCtxt<Ctxt>
             + Clone
             + Eq
@@ -290,6 +291,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                         None,
                         ctxt,
                     );
+                    EdgeKind::on_rename(self.graph_mut(), &renamed, ctxt);
                     restore.set_renamed(renamed.into_iter().collect());
                 }
                 ApplyActionResult::changed_no_display()
@@ -321,10 +323,11 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     capabilities,
                     ctxt,
                 );
+                EdgeKind::on_rename(self.graph_mut(), &renamed, ctxt);
                 action.renamed = renamed.into_iter().collect();
                 result
             }
-            BorrowPcgActionKind::RemoveEdge { edge, .. } => {
+            BorrowPcgActionKind::RemoveEdge { edge } => {
                 let removed = self.remove(&edge.value, capabilities, ctxt);
                 // A client replays this action against its own copy of the
                 // graph, so the edge must be in the graph exactly as named.
@@ -334,10 +337,29 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     "RemoveEdge of an edge that is not in the graph: {}",
                     edge.value.display_string(ctxt)
                 );
+                if removed {
+                    edge.value
+                        .on_remove_edge(self.graph_mut(), &edge.conditions, ctxt);
+                }
                 ApplyActionResult::from_changed(removed)
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                ApplyActionResult::from_changed(self.graph_mut().insert(edge.clone(), ctxt))
+                let changed = self.graph_mut().insert(edge.clone(), ctxt);
+                if changed {
+                    edge.value
+                        .on_add_edge(self.graph_mut(), &edge.conditions, ctxt);
+                }
+                ApplyActionResult::from_changed(changed)
+            }
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => {
+                edge.value
+                    .on_fold_lp(self.graph_mut(), &edge.conditions, ctxt);
+                ApplyActionResult::changed_no_display()
+            }
+            BorrowPcgActionKind::UnfoldLifetimeProjection { edge } => {
+                edge.value
+                    .on_unfold_lp(self.graph_mut(), &edge.conditions, ctxt);
+                ApplyActionResult::changed_no_display()
             }
             BorrowPcgActionKind::ReplaceEdge { old, new } => {
                 let removed = self.remove(&old.value, capabilities, ctxt);
@@ -351,6 +373,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     action.label(),
                     ctxt,
                 );
+                EdgeKind::on_rename(self.graph_mut(), &renamed, ctxt);
                 action.set_renamed(renamed.into_iter().collect());
                 ApplyActionResult::from_changed(changed)
             }
@@ -578,6 +601,7 @@ impl<'a, 'tcx> BorrowsState<'a, 'tcx> {
             region,
             ctxt,
         );
+        let assigned_lp = borrow_edge.assigned_lifetime_projection(ctxt.ctxt());
         assert!(self.graph.insert(
             BorrowPcgEdge::new(
                 BorrowPcgEdgeKind::Borrow(borrow_edge),
@@ -585,6 +609,8 @@ impl<'a, 'tcx> BorrowsState<'a, 'tcx> {
             ),
             ctxt.ctxt()
         ));
+        self.graph
+            .insert_held(assigned_lp, self.validity_conditions.clone(), ctxt.ctxt());
 
         if let BorrowKind::Mut {
             kind: MutBorrowKind::Default | MutBorrowKind::ClosureCapture,

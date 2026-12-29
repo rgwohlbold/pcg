@@ -157,9 +157,9 @@ impl<'tcx> PcgActions<'tcx> {
             .iter()
             .filter_map(|action| match action {
                 PcgAction::Borrow(BorrowPcgAction {
-                    kind: BorrowPcgActionKind::RemoveEdge { edge, semantics },
+                    kind: BorrowPcgActionKind::RemoveEdge { edge },
                     ..
-                }) => Some(BorrowPcgUnblockAction::new(edge.clone(), *semantics)),
+                }) => Some(BorrowPcgUnblockAction::new(edge.clone())),
                 _ => None,
             })
             .collect()

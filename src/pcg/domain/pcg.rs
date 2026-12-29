@@ -4,7 +4,6 @@ use crate::{
     DebugLines,
     action::{AppliedActions, BorrowPcgAction, OwnedPcgAction, PcgActions},
     borrow_pcg::{
-        action::PermissionSemantics,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
         edge::{borrow::BorrowEdge, kind::BorrowPcgEdgeKind},
@@ -443,13 +442,27 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                     },
                     ctxt,
                 ) {
+                    if slf
+                        .borrow
+                        .graph
+                        .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                    {
+                        slf.borrow.graph.update_held_for_fold_lp(
+                            edge.kind(),
+                            edge.conditions(),
+                            ctxt,
+                        );
+                        actions.push(
+                            BorrowPcgAction::fold_lifetime_projection(
+                                edge.clone(),
+                                "bridge: fold view the loop head does not have",
+                            )
+                            .into(),
+                        );
+                    }
                     actions.push(
                         BorrowPcgAction::remove_edge(
                             edge.clone(),
-                            PermissionSemantics::of_removal(
-                                edge.kind(),
-                                PermissionSemantics::Return,
-                            ),
                             "bridge: a view the loop head does not have",
                         )
                         .into(),
@@ -480,24 +493,59 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 },
                 ctxt,
             ) {
+                if slf
+                    .borrow
+                    .graph
+                    .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                {
+                    slf.borrow
+                        .graph
+                        .update_held_for_fold_lp(edge.kind(), edge.conditions(), ctxt);
+                    actions.push(
+                        BorrowPcgAction::fold_lifetime_projection(
+                            edge.clone(),
+                            "bridge: fold view that another path to the join cannot have",
+                        )
+                        .into(),
+                    );
+                }
                 slf.borrow.graph.remove(edge.kind());
                 actions.push(
                     BorrowPcgAction::remove_edge(
                         edge.clone(),
-                        PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return),
                         "bridge: a view that another path to the join cannot have",
                     )
                     .into(),
                 );
             }
             for kind in slf.missing_lifetime_projection_views(target.borrow.graph(), ctxt) {
+                let edge = BorrowPcgEdge::new(kind, slf.borrow.validity_conditions.clone());
                 actions.push(
                     BorrowPcgAction::add_edge(
-                        BorrowPcgEdge::new(kind, slf.borrow.validity_conditions.clone()),
+                        edge.clone(),
                         "bridge: a view that other paths to the join have",
                     )
                     .into(),
                 );
+                if matches!(
+                    edge.kind(),
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(exp)
+                    ) if !exp.base.is_future()
+                ) {
+                    slf.borrow.graph.update_held_for_unfold_lp(
+                        edge.kind(),
+                        edge.conditions(),
+                        ctxt,
+                    );
+                    actions.push(
+                        BorrowPcgAction::unfold_lifetime_projection(
+                            edge,
+                            "bridge: unfold view that other paths to the join have",
+                        )
+                        .into(),
+                    );
+                }
             }
         }
         Ok(actions)

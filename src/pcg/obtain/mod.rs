@@ -1,6 +1,5 @@
 pub(crate) mod expand;
 
-use crate::borrow_pcg::action::PermissionSemantics;
 use std::marker::PhantomData;
 
 use crate::{
@@ -296,9 +295,8 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 )))?;
                 for rp in place.lifetime_projections(ctxt) {
                     let rest = match pe.guide() {
-                        Some(guide) if guide.is_partial() => {
-                            self.remove_partial_lifetime_projection_expansion(rp.into(), guide)?
-                        }
+                        Some(guide) if guide.is_partial() => self
+                            .remove_partial_lifetime_projection_expansion(rp.into(), guide, ctxt)?,
                         _ => None,
                     };
                     let rp_expansion: Vec<LocalLifetimeProjection<'tcx>> = place
@@ -338,12 +336,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         for node in &rp_expansion {
                             if let Some(place) = node.base.as_current_place() {
                                 let labeller = SetLabel(self.prev_snapshot_location());
-                                self.borrows_state().graph.label_place(
+                                let replacements = self.borrows_state().graph.label_place(
                                     (*place).into(),
                                     LabelPlaceReason::Collapse,
                                     &labeller,
                                     ctxt,
                                 );
+                                self.borrows_state().graph.rename_held(&replacements, ctxt);
                             }
                         }
                         self.apply_action(
@@ -541,13 +540,22 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .collect::<Vec<_>>();
         for edge in edges {
+            if self
+                .borrows_state()
+                .graph
+                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+            {
+                self.apply_action(
+                    BorrowPcgAction::fold_lifetime_projection(
+                        edge.clone(),
+                        "collapse: fold lifetime projection",
+                    )
+                    .into(),
+                )?;
+            }
             self.apply_action(
-                BorrowPcgAction::remove_edge(
-                    edge,
-                    PermissionSemantics::Return,
-                    "collapse: the expansion records nothing",
-                )
-                .into(),
+                BorrowPcgAction::remove_edge(edge, "collapse: the expansion records nothing")
+                    .into(),
             )?;
         }
         Ok(())
@@ -557,10 +565,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
     /// contents were overwritten, which is kept until the place's expansion is
     /// collapsed. Returns the expansion's base if it is labelled: `rp`'s
     /// contents before the write, which hold the rest of the place.
-    fn remove_partial_lifetime_projection_expansion(
+    fn remove_partial_lifetime_projection_expansion<
+        Ctxt: HasBorrowCheckerCtxt<'a, 'tcx> + DebugCtxt,
+    >(
         &mut self,
         rp: LocalLifetimeProjection<'tcx>,
         guide: RepackGuide,
+        ctxt: Ctxt,
     ) -> Result<Option<LocalLifetimeProjection<'tcx>>, PcgError> {
         let edges = self
             .borrows_state()
@@ -587,11 +598,21 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             {
                 rest = Some(base);
             }
-            let semantics =
-                PermissionSemantics::of_removal(edge.kind(), PermissionSemantics::Return);
-            self.apply_action(
-                BorrowPcgAction::remove_edge(edge, semantics, "collapse of a partial expansion")
+            if self
+                .borrows_state()
+                .graph
+                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+            {
+                self.apply_action(
+                    BorrowPcgAction::fold_lifetime_projection(
+                        edge.clone(),
+                        "collapse of a partial expansion: fold lifetime projection",
+                    )
                     .into(),
+                )?;
+            }
+            self.apply_action(
+                BorrowPcgAction::remove_edge(edge, "collapse of a partial expansion").into(),
             )?;
         }
         Ok(rest)
@@ -615,12 +636,13 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         for node in expansion {
             if let Some(place) = node.base.as_current_place() {
                 let labeller = SetLabel(self.prev_snapshot_location());
-                self.borrows_state().graph.label_place(
+                let replacements = self.borrows_state().graph.label_place(
                     (*place).into(),
                     LabelPlaceReason::Collapse,
                     &labeller,
                     ctxt,
                 );
+                self.borrows_state().graph.rename_held(&replacements, ctxt);
                 let mut node = *node;
                 let mut replacements = HashSet::default();
                 node.label_place_conditionally(
