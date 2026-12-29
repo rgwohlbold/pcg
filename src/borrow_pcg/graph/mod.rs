@@ -13,14 +13,17 @@ use crate::{
         GeneralizedLifetime,
         edge_data::{LabelEdgeLifetimeProjections, LabelNodePredicate, NodeReplacement},
         has_pcs_elem::LabelLifetimeProjectionResult,
-        region_projection::LifetimeProjectionLabel,
+        region_projection::{LifetimeProjection, LifetimeProjectionLabel},
         validity_conditions::ValidityConditionOps,
     },
     coupling::PcgCoupledEdgeKind,
     error::{PcgError, PcgUnsupportedError},
     owned_pcg::ExpandedPlace,
     pcg::{PcgNode, PcgNodeLike, PcgNodeWithPlace},
-    rustc_interface::{data_structures::fx::FxHashSet, middle::mir},
+    rustc_interface::{
+        data_structures::fx::FxHashSet,
+        middle::{mir, ty},
+    },
     utils::{
         CompilerCtxt, DEBUG_BLOCK, DEBUG_IMGCAT, DebugCtxt, DebugImgcat, HasBorrowCheckerCtxt,
         HasCompilerCtxt, PcgNodeComponent, PcgPlace, Place, PlaceLike,
@@ -433,7 +436,18 @@ impl<'tcx> BorrowsGraph<'tcx> {
                     return None;
                 }
                 let (holder, label) = holder(borrow)?;
-                let moved = borrow.held_by(holder, label);
+                // The type of a field in the MIR can name a lifetime differently
+                // than the type of the struct, whose name the struct's lifetime
+                // projection uses. The struct has no projection for a lifetime
+                // that only a bound on an associated type gives the field.
+                let assigned = borrow.assigned_ref().with_inherent_region(ctxt);
+                let ty::Ref(region, _, _) = assigned.place().rust_ty(ctxt).kind() else {
+                    return None;
+                };
+                LifetimeProjection::new(holder, GeneralizedLifetime::from(*region), label, ctxt)?;
+                let moved = borrow
+                    .reassigned(assigned, borrow.holder())
+                    .held_by(holder, label);
                 Some(BorrowPcgAction::replace_edge(
                     edge.to_owned_edge(),
                     BorrowPcgEdge::new(moved.into(), edge.conditions.clone()),
