@@ -11,7 +11,9 @@ fn f<'a>(mut list: List<&'a mut i32>, s: &'a mut i32) -> List<&'a mut i32> {
     // (reborrow of s for list.head) and the old version of list for list.tail
 
 
-// PCG: bb0[6] pre_operands: borrow: list.head before bb0[6]:PreOperands = &mut  *s
+// `list` holds the borrow of `*s` until it is returned.
+// PCG: bb0[7] pre_operands: borrow: list.head in list = &mut  *s
+// ~PCG: bb0[7] pre_operands: Restore capability E to s
 // PCG: bb0[6] pre_operands: list.tail before bb0[6]:PreOperands↓'?7 -> list↓'?7
 // PCG: bb0[6] pre_operands: list↓'?7 before bb0[1]:PreOperands -> list↓'?7
 // PCG: bb0[6] pre_operands: {list↓'?7 before bb0[1]:PreOperands} -> {list.head before bb0[1]:PostOperands↓'?7, list.tail before bb0[6]:PreOperands↓'?7}
