@@ -6,12 +6,16 @@ use crate::{
     borrow_pcg::{
         self,
         action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason, PermissionSemantics},
-        borrow_pcg_edge::BorrowPcgEdge,
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
-        edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
+        edge::{
+            borrow_flow::{BorrowFlowEdgeKind, private::FutureEdgeKind},
+            deref::DerefEdge,
+            kind::BorrowPcgEdgeKind,
+        },
         edge_data::{EdgeData, LabelNodePredicate},
         graph::Conditioned,
-        region_projection::LifetimeProjectionLabel,
+        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -778,6 +782,26 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 ApplyActionResult::changed_no_display(),
             ));
         }
+        let mut became_current = Vec::new();
+        for applied_action in &applied {
+            if let PcgAction::Borrow(borrow_action) = &applied_action.action {
+                let renamed = match borrow_action.kind() {
+                    BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
+                    BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
+                    _ => &[],
+                };
+                for replacement in renamed {
+                    if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
+                        (replacement.from(), replacement.to())
+                        && from.label() == Some(LifetimeProjectionLabel::Future)
+                        && to.label().is_none()
+                        && let Some(local) = to.base().as_local_place()
+                    {
+                        became_current.push(to.with_base(local));
+                    }
+                }
+            }
+        }
         if let Some(actions) = &mut self.actions {
             for applied in applied {
                 #[cfg(feature = "visualization")]
@@ -796,6 +820,72 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     );
                 }
                 actions.push(applied);
+            }
+        }
+        self.retire_superseded_expansions(&became_current)?;
+        Ok(())
+    }
+
+    /// Retires any earlier-version expansion `base@loc -> parts` whose `parts`
+    /// are all sources of `FromExpansion` edges into `current` (a projection
+    /// whose future node just became current): `parts`'s permissions have
+    /// moved into `current`, so the old expansion holds none.
+    fn retire_superseded_expansions(
+        &mut self,
+        became_current: &[LocalLifetimeProjection<'tcx>],
+    ) -> Result<(), PcgError> {
+        for &current in became_current {
+            let from_exp_sources: HashSet<PcgNode<'tcx>> = self
+                .pcg
+                .borrow
+                .graph()
+                .edges()
+                .filter_map(|edge| match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if flow.kind
+                            == BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion)
+                            && flow.short() == current =>
+                    {
+                        Some(PcgNode::LifetimeProjection(flow.long()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if from_exp_sources.is_empty() {
+                continue;
+            }
+            let to_retire: Vec<BorrowPcgEdge<'tcx>> = self
+                .pcg
+                .borrow
+                .graph()
+                .edges()
+                .filter(|edge| {
+                    matches!(
+                        edge.kind(),
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(expansion),
+                        ) if matches!(
+                            expansion.base().label(),
+                            Some(LifetimeProjectionLabel::Location(_))
+                        ) && expansion.base().with_label(None, self.ctxt) == current
+                            && !expansion.expansion().is_empty()
+                            && expansion.expansion().iter().all(|part| {
+                                from_exp_sources
+                                    .contains(&PcgNode::LifetimeProjection((*part).into()))
+                            })
+                    )
+                })
+                .map(BorrowPcgEdgeLike::to_owned_edge)
+                .collect();
+            for edge in to_retire {
+                self.record_and_apply_action(
+                    BorrowPcgAction::remove_edge(
+                        edge,
+                        PermissionSemantics::Ignore,
+                        "Expansion superseded by future projection becoming current",
+                    )
+                    .into(),
+                )?;
             }
         }
         Ok(())
