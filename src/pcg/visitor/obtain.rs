@@ -783,6 +783,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             ));
         }
         let mut became_current = Vec::new();
+        let mut dropped_future = Vec::new();
         for applied_action in &applied {
             if let PcgAction::Borrow(borrow_action) = &applied_action.action {
                 let renamed = match borrow_action.kind() {
@@ -790,6 +791,19 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
                     _ => &[],
                 };
+                // A future node whose expansion source edge is removed never
+                // becomes current: the old expansion it would supersede holds
+                // no permissions either.
+                if let BorrowPcgActionKind::RemoveEdge { edge, .. } = borrow_action.kind()
+                    && let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind()
+                    && flow.kind == BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion)
+                    && flow.short().label() == Some(LifetimeProjectionLabel::Future)
+                {
+                    dropped_future.push((
+                        flow.short().with_label(None, self.ctxt),
+                        PcgNode::LifetimeProjection(flow.long()),
+                    ));
+                }
                 for replacement in renamed {
                     if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
                         (replacement.from(), replacement.to())
@@ -822,7 +836,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 actions.push(applied);
             }
         }
-        self.retire_superseded_expansions(&became_current)?;
+        self.retire_superseded_expansions(&became_current, &dropped_future)?;
         Ok(())
     }
 
@@ -833,8 +847,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
     fn retire_superseded_expansions(
         &mut self,
         became_current: &[LocalLifetimeProjection<'tcx>],
+        dropped_future: &[(LocalLifetimeProjection<'tcx>, PcgNode<'tcx>)],
     ) -> Result<(), PcgError> {
-        for &current in became_current {
+        let targets = became_current.iter().map(|&current| (current, None)).chain(
+            dropped_future
+                .iter()
+                .map(|&(current, source)| (current, Some(source))),
+        );
+        for (current, removed_source) in targets.collect::<Vec<_>>() {
             let mut from_exp_sources: HashSet<PcgNode<'tcx>> = self
                 .pcg
                 .borrow
@@ -851,6 +871,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     _ => None,
                 })
                 .collect();
+            from_exp_sources.extend(removed_source);
             if from_exp_sources.is_empty() {
                 continue;
             }
@@ -863,7 +884,8 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 .edges()
                 .filter_map(|edge| match edge.kind() {
                     BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if flow.kind == BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf)
+                        if flow.kind
+                            == BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf)
                             && from_exp_sources
                                 .contains(&PcgNode::LifetimeProjection(flow.short().into())) =>
                     {
