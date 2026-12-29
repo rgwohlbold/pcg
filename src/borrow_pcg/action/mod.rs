@@ -431,7 +431,8 @@ impl PermissionSemantics {
     /// only once it becomes current, an aggregate's target with a version
     /// label was expanded since (its parts hold them), and one whose place is
     /// labelled passed them on with its value. The removal of an expansion of
-    /// an earlier version has `earlier_version`.
+    /// an earlier version has `Ignore` if it was superseded when a future
+    /// version became current, and `earlier_version` otherwise.
     pub(crate) fn of_removal(
         edge: &BorrowPcgEdgeKind<'_>,
         earlier_version: PermissionSemantics,
@@ -450,6 +451,9 @@ impl PermissionSemantics {
             )) => match expansion.base.label() {
                 None => PermissionSemantics::Return,
                 Some(LifetimeProjectionLabel::Future) => PermissionSemantics::Ignore,
+                Some(LifetimeProjectionLabel::Location(_)) if expansion.superseded => {
+                    PermissionSemantics::Ignore
+                }
                 Some(LifetimeProjectionLabel::Location(_)) => earlier_version,
             },
             _ => PermissionSemantics::Return,

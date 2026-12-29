@@ -8,10 +8,14 @@ use crate::{
         action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason, PermissionSemantics},
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
-        edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
+        edge::{
+            borrow_flow::{BorrowFlowEdgeKind, private::FutureEdgeKind},
+            deref::DerefEdge,
+            kind::BorrowPcgEdgeKind,
+        },
         edge_data::{EdgeData, LabelNodePredicate},
         graph::{BorrowsGraph, Conditioned},
-        region_projection::LifetimeProjectionLabel,
+        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -381,6 +385,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     semantics = PermissionSemantics::Ignore;
                 }
             }
+        }
+        if semantics == PermissionSemantics::Return
+            && !self
+                .pcg
+                .borrows_graph()
+                .removal_returns_to_base(edge.kind(), self.ctxt.bc_ctxt())
+        {
+            semantics = PermissionSemantics::Ignore;
         }
         self.record_and_apply_action(
             BorrowPcgAction::remove_edge(edge.clone(), semantics, context.to_owned()).into(),
@@ -890,6 +902,26 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 ApplyActionResult::changed_no_display(),
             ));
         }
+        let mut became_current = Vec::new();
+        for applied_action in &applied {
+            if let PcgAction::Borrow(borrow_action) = &applied_action.action {
+                let renamed = match borrow_action.kind() {
+                    BorrowPcgActionKind::LabelLifetimeProjection(label) => label.renamed_nodes(),
+                    BorrowPcgActionKind::Restore(restore) => restore.renamed_nodes(),
+                    _ => &[],
+                };
+                for replacement in renamed {
+                    if let (PcgNode::LifetimeProjection(from), PcgNode::LifetimeProjection(to)) =
+                        (replacement.from(), replacement.to())
+                        && from.label() == Some(LifetimeProjectionLabel::Future)
+                        && to.label().is_none()
+                        && let Some(local) = to.base().as_local_place()
+                    {
+                        became_current.push(to.with_base(local));
+                    }
+                }
+            }
+        }
         if let Some(actions) = &mut self.actions {
             for applied in applied {
                 #[cfg(feature = "visualization")]
@@ -910,7 +942,79 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 actions.push(applied);
             }
         }
+        self.mark_superseded_expansions(&became_current);
         Ok(())
+    }
+
+    /// Marks any earlier-version expansion `base@loc -> parts` where at least
+    /// one part matches (by place and region, ignoring lifetime-projection
+    /// version labels) a source of a `FromExpansion` edge into `current`, a
+    /// projection whose future node just became current. Once any part's
+    /// permissions have moved into `current`, removing the old expansion can
+    /// no longer fold `parts` back into `base@loc`; leaving the edge in the
+    /// graph preserves reachability and liveness, while marking it superseded
+    /// gives its eventual removal `PermissionSemantics::Ignore`.
+    fn mark_superseded_expansions(&mut self, became_current: &[LocalLifetimeProjection<'tcx>]) {
+        for &current in became_current {
+            let from_exp_sources: HashSet<_> = self
+                .pcg
+                .borrow
+                .graph()
+                .edges()
+                .filter_map(|edge| match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if flow.kind
+                            == BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion)
+                            && flow.short() == current =>
+                    {
+                        Some(flow.long().with_label(None, self.ctxt))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if from_exp_sources.is_empty() {
+                continue;
+            }
+            let to_mark: Vec<BorrowPcgEdgeKind<'tcx>> = self
+                .pcg
+                .borrow
+                .graph()
+                .edges()
+                .filter(|edge| {
+                    matches!(
+                        edge.kind(),
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(expansion),
+                        ) if !expansion.superseded
+                            && matches!(
+                                expansion.base().label(),
+                                Some(LifetimeProjectionLabel::Location(_))
+                            )
+                            && expansion.base().with_label(None, self.ctxt) == current
+                            && expansion.expansion().iter().any(|part| {
+                                from_exp_sources
+                                    .contains(&(*part).with_label(None, self.ctxt).into())
+                            })
+                    )
+                })
+                .map(|edge| edge.kind().clone())
+                .collect();
+            for old_kind in to_mark {
+                if let Some(conditions) = self.pcg.borrow.graph.edges.remove(&old_kind) {
+                    let mut new_kind = old_kind;
+                    if let BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(expansion),
+                    ) = &mut new_kind
+                    {
+                        expansion.superseded = true;
+                    }
+                    self.pcg
+                        .borrow
+                        .graph
+                        .insert(BorrowPcgEdge::new(new_kind, conditions), self.ctxt);
+                }
+            }
+        }
     }
     pub(crate) fn phase(&self) -> Option<EvalStmtPhase> {
         match self.prev_snapshot_location {

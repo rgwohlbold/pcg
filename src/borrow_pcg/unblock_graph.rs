@@ -358,6 +358,7 @@ impl<'tcx> UnblockGraph<'tcx> {
             base: later,
             expansion: parts.clone(),
             guide: None,
+            superseded: false,
         });
         let sources = parts.iter().map(|node| ((*node).into(), None)).collect();
         Some([
@@ -405,6 +406,7 @@ impl<'tcx> UnblockGraph<'tcx> {
                 base: projection,
                 expansion: parts,
                 guide: None,
+                superseded: false,
             })
             .into(),
             edge.conditions().clone(),

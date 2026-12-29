@@ -232,6 +232,9 @@ pub(crate) mod internal {
         pub(crate) base: Node,
         pub(crate) expansion: Vec<Node>,
         pub(crate) guide: Option<RepackGuide>,
+        /// Whether a future version of `base` has become current and taken
+        /// the permissions of `expansion`, so removing this edge returns none.
+        pub(crate) superseded: bool,
     }
 }
 
@@ -604,6 +607,7 @@ impl<'tcx, Node: PcgNodeComponent + 'tcx> BorrowPcgExpansionData<Node> {
                 .into_iter()
                 .map(|elem| base.project_deeper(elem, ctxt))
                 .collect::<Result<Vec<_>, _>>()?,
+            superseded: false,
         };
         result.assert_validity(ctxt);
         Ok(result)
