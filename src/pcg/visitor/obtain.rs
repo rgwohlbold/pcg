@@ -8,13 +8,10 @@ use crate::{
         action::{ApplyActionResult, BorrowPcgActionKind, LabelPlaceReason},
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::{BorrowPcgExpansion, PlaceExpansion},
-        edge::{
-            borrow_flow::private::FutureEdgeKind,
-            deref::DerefEdge,
-            kind::{BorrowPcgEdgeKind, BorrowPcgEdgeType},
-        },
+        edge::{deref::DerefEdge, kind::BorrowPcgEdgeKind},
         edge_data::{EdgeData, LabelNodePredicate},
         graph::Conditioned,
+        region_projection::LifetimeProjectionLabel,
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     owned_pcg::{LocalExpansions, RepackOp},
@@ -533,6 +530,19 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                     )
                     .into(),
                 )?;
+                // `p` holds no value anymore, so its lifetime projections are
+                // earlier versions: they stood for its value before this point.
+                let label = self.prev_snapshot_location();
+                for rp in p.lifetime_projections(self.ctxt) {
+                    self.record_and_apply_action(
+                        BorrowPcgAction::label_lifetime_projection(
+                            LabelNodePredicate::postfix_lifetime_projection(rp.into()),
+                            Some(label.into()),
+                            "Label the lifetime projections of a weakened place",
+                        )
+                        .into(),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -540,7 +550,8 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
 
     /// Whether the borrow graph still needs `place`'s current value: via a
     /// dereference of (or enclosing) `place`, a borrow assigned to `place`,
-    /// or an `AggregateEdge` targeting a current lifetime projection of `place`.
+    /// a mutable borrow of `place`, or an `AggregateEdge` targeting a current
+    /// lifetime projection of `place`.
     fn reference_in_use(&self, place: Place<'tcx>) -> bool {
         let current = MaybeLabelledPlace::Current(place);
         self.pcg
@@ -556,7 +567,10 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                                 if deref_place.is_prefix_of(place)
                         )
                 }
-                BorrowPcgEdgeKind::Borrow(borrow) => borrow.assigned_ref == current,
+                BorrowPcgEdgeKind::Borrow(borrow) => {
+                    borrow.assigned_ref == current
+                        || (borrow.is_mut() && borrow.blocked_place == current)
+                }
                 BorrowPcgEdgeKind::Aggregate(aggregate) => {
                     aggregate.target().base() == current && aggregate.target().label().is_none()
                 }
@@ -926,15 +940,32 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 )
                 .into(),
             )?;
+            let mut predicate = vec![
+                LabelNodePredicate::PlaceEquals(place),
+                LabelNodePredicate::InSourceNodes,
+            ];
+            // A write to a place only updates what flows into an enclosing
+            // place's future node (`FromExpansion`): overwriting a borrower
+            // replaces its reference, so its old `FromBorrow` edge must stay
+            // on the labelled place and not attach the new value to the old
+            // lender. A place whose storage ends is not written, so its future
+            // nodes stay future on both sides of their future edges, while its
+            // other source nodes (such as an argument's post-call projections)
+            // still become current.
+            if obtain_type == ObtainType::ForStorageDead {
+                predicate.push(LabelNodePredicate::from_expansion_or_borrow_edge());
+                predicate.push(
+                    LabelNodePredicate::LifetimeProjectionLabelEquals(Some(
+                        LifetimeProjectionLabel::Future,
+                    ))
+                    .not(),
+                );
+            } else {
+                predicate.push(LabelNodePredicate::from_expansion_edge());
+            }
             self.record_and_apply_action(
                 BorrowPcgAction::label_lifetime_projection(
-                    LabelNodePredicate::And(vec![
-                        LabelNodePredicate::PlaceEquals(place),
-                        LabelNodePredicate::InSourceNodes,
-                        LabelNodePredicate::EdgeType(BorrowPcgEdgeType::BorrowFlow {
-                            future_edge_kind: Some(FutureEdgeKind::FromExpansion),
-                        }),
-                    ]),
+                    LabelNodePredicate::And(predicate),
                     None,
                     "label place and update related capabilities",
                 )
@@ -1069,6 +1100,20 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
             place.display_string(self.ctxt)
         );
         self.expand_to(place, obtain_type, self.ctxt)?;
+
+        // The expansion may have created the lifetime projections of `place`,
+        // which step 1 could not label yet: they hold the contents that the
+        // write replaces.
+        if obtain_cap.is_write() {
+            self.record_and_apply_action(
+                BorrowPcgAction::label_place_and_update_related_capabilities(
+                    place,
+                    self.prev_snapshot_location(),
+                    LabelPlaceReason::Write,
+                )
+                .into(),
+            )?;
+        }
 
         if obtain_type == ObtainType::ForStorageDead
             && let Some(cap @ (CapabilityKind::Exclusive | CapabilityKind::ShallowExclusive)) =
