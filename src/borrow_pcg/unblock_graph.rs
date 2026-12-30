@@ -27,7 +27,7 @@ use crate::{
 
 use super::borrow_pcg_edge::{BlockedNode, BorrowPcgEdgeLike};
 use crate::{
-    borrow_pcg::{edge_data::EdgeData, state::BorrowsState},
+    borrow_pcg::{edge_data::EdgeData, graph::BorrowsGraph, state::BorrowsState},
     utils::CompilerCtxt,
 };
 
@@ -44,24 +44,28 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
 /// An action of unblocking nodes in the Borrow PCG.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    RemoveEdge(Edge, PhantomData<&'tcx ()>),
+    /// Removes the edge from the graph.
+    RemoveEdge(Edge),
     /// Adds the edge: the aggregate edge that puts a lifetime projection back
     /// together from the nodes of its expansion once the expansion is
     /// removed, as collapsing an owned place does.
     AddEdge(Edge, PhantomData<&'tcx ()>),
+    /// Folds part lifetime projections into a base/target lifetime projection.
     FoldLifetimeProjection(Edge),
+    /// Unfolds a base/target lifetime projection into its part lifetime
+    /// projections.
     UnfoldLifetimeProjection(Edge),
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
     pub fn new(edge: Edge) -> Self {
-        Self::RemoveEdge(edge, PhantomData)
+        Self::RemoveEdge(edge)
     }
 
-    /// The edge the action removes or adds.
+    /// The edge the action removes, adds, folds, or unfolds.
     pub fn edge(&self) -> &Edge {
         match self {
-            Self::RemoveEdge(edge, _)
+            Self::RemoveEdge(edge)
             | Self::AddEdge(edge, _)
             | Self::FoldLifetimeProjection(edge)
             | Self::UnfoldLifetimeProjection(edge) => edge,
@@ -110,6 +114,8 @@ impl<'tcx> UnblockGraph<'tcx> {
                     continue;
                 }
                 Self::redirect_held(edge, &mut to_keep, &mut redirected, ctxt)?;
+                // An earlier version gets its permissions back by the
+                // aggregate edge of `reassembly`.
                 let mut fold_on_remove = false;
                 let mut unfold_on_remove = false;
                 match edge.kind() {
@@ -136,14 +142,49 @@ impl<'tcx> UnblockGraph<'tcx> {
                     }
                     _ => {}
                 }
-                if fold_on_remove {
-                    actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(edge.clone()));
-                } else if unfold_on_remove {
+                // A borrow whose reference is stored in a part of a place is
+                // given back by the reference, once the place's projection is
+                // expanded down to it (see `expansions_to_stored_reference`).
+                let (expansions, removed) = match edge.kind() {
+                    BorrowPcgEdgeKind::Borrow(borrow) => {
+                        let (expansions, borrow) = BorrowsGraph::expansions_to_stored_reference(
+                            borrow,
+                            edge.conditions(),
+                            ctxt.bc_ctxt(),
+                        )
+                        .map_err(|err| PcgInternalError::new(format!("{err:?}")))?;
+                        (
+                            expansions,
+                            BorrowPcgEdge::new(borrow.into(), edge.conditions().clone()),
+                        )
+                    }
+                    _ => (vec![], edge.clone()),
+                };
+                for expansion in &expansions {
+                    actions.push(BorrowPcgUnblockAction::AddEdge(
+                        expansion.clone(),
+                        PhantomData,
+                    ));
                     actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
-                        edge.clone(),
+                        expansion.clone(),
                     ));
                 }
-                actions.push(BorrowPcgUnblockAction::new(edge.clone()));
+                if fold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::FoldLifetimeProjection(
+                        removed.clone(),
+                    ));
+                } else if unfold_on_remove {
+                    actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
+                        removed.clone(),
+                    ));
+                }
+                actions.push(BorrowPcgUnblockAction::new(removed));
+                actions.extend(
+                    expansions
+                        .into_iter()
+                        .rev()
+                        .map(BorrowPcgUnblockAction::new),
+                );
                 for added in Self::reassembly(edge)
                     .into_iter()
                     .chain(Self::reexpansion(edge, &edges, &mut expanded_again))

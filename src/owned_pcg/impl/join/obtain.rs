@@ -70,6 +70,16 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
                         );
                     }
                 }
+                let moves = self
+                    .data
+                    .borrows
+                    .graph()
+                    .held_borrow_moves(&action.kind, self.ctxt.bc_ctxt());
+                for mut moved in moves {
+                    self.data
+                        .borrows
+                        .apply_action(&mut moved, self.data.capabilities, self.ctxt);
+                }
                 let result =
                     self.data
                         .borrows

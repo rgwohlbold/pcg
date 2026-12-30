@@ -106,7 +106,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 round = self.identify_leaf_edges_to_remove(for_place);
                 round.reverse();
             }
-            let Some(action) = round.pop() else {
+            let Some(action) = self.next_removal(&mut round) else {
                 self.merge_settled_snapshots()?;
                 break self.finish_weakening_places_with_dead_lifetime_projections(&removed_edges);
             };
@@ -282,6 +282,40 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .blocked_nodes(self.ctxt)
                     .any(|input| local(input).is_some_and(|l| l != post_state))
         })
+    }
+
+    /// Takes the next removal, the last of `round`, unless it removes a mutable
+    /// borrow whose reference is stored in a part of a current lifetime
+    /// projection's expansion that `round` also removes: that expansion is
+    /// collapsed first, which moves the borrow to its base. Removing the borrow
+    /// then expands the base down to the reference again, and the collapse does
+    /// not need what the reference held after the borrow gave it back.
+    fn next_removal(&self, round: &mut Vec<RemovalAction<'tcx>>) -> Option<RemovalAction<'tcx>> {
+        let ctxt = self.ctxt;
+        if let Some(RemovalAction::RemoveOtherEdge(edge, _)) = round.last()
+            && let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind()
+            && borrow.is_mut()
+            && borrow.holder().is_some()
+        {
+            let holder: LocalNode<'tcx> =
+                PcgNode::LifetimeProjection(borrow.assigned_lifetime_projection(ctxt));
+            if let Some(index) = round.iter().position(|action| {
+                let RemovalAction::RemoveOtherEdge(candidate, _) = action else {
+                    return false;
+                };
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(
+                    expansion @ BorrowPcgExpansion::LifetimeProjection(projection_expansion),
+                ) = candidate.kind()
+                else {
+                    return false;
+                };
+                projection_expansion.base.label().is_none()
+                    && expansion.expansion().contains(&holder)
+            }) {
+                return Some(round.remove(index));
+            }
+        }
+        round.pop()
     }
 
     /// The aggregate edge into the holder of `edge`, if `edge` is a borrow
