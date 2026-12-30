@@ -4,23 +4,29 @@ use super::PcgError;
 use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
+        GeneralizedLifetime,
         borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
-            borrow_flow::{BorrowFlowEdgeKind, private::FutureEdgeKind},
+            abstraction::FunctionCallOrLoop,
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, private::FutureEdgeKind},
             deref::DerefEdge,
             kind::BorrowPcgEdgeKind,
         },
         edge_data::EdgeData,
         graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
-        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection, PlaceOrConst},
+        region_projection::{
+            LifetimeProjectionLabel, LocalLifetimeProjection, PcgRegion, PlaceOrConst,
+        },
+        unblock_graph::UnblockGraph,
     },
+    coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
         CapabilityKind, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
-    rustc_interface::middle::mir,
+    rustc_interface::middle::{mir, ty},
     utils::{
         DataflowCtxt, DebugCtxt, HasPlace, PackStrategy, Place, PlaceLike,
         data_structures::{HashMap, HashSet},
@@ -80,6 +86,8 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             ctxt,
         )?;
         let mut removed_edges = Vec::new();
+        // The nodes that hold what a removed call's wand returned.
+        let mut returned_by_wand = HashSet::default();
         // The identified removals not yet done, the next one last.
         let mut round = Vec::new();
         loop {
@@ -109,10 +117,30 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     self.remove_deref_edges_to(place, edges, &reason)?;
                 }
                 RemovalAction::RemoveOtherEdge(borrow_pcg_edge, reason) => {
+                    let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
                         &reason,
                     )?;
+                    // Added only to state the move, and forgotten again so that
+                    // it cannot form a cycle with an edge kept on another branch.
+                    if let Some(returning) = returning {
+                        self.record_and_apply_action(
+                            BorrowPcgAction::add_edge(
+                                returning.clone(),
+                                "Return the contents of a removed edge's blocking node",
+                            )
+                            .into(),
+                        )?;
+                        self.record_and_apply_action(
+                            BorrowPcgAction::remove_edge(
+                                returning,
+                                "Returned the contents of a removed edge's blocking node"
+                                    .to_owned(),
+                            )
+                            .into(),
+                        )?;
+                    }
                     removed_edges.push(borrow_pcg_edge);
                 }
             }
@@ -127,6 +155,106 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 "Packing old and dead borrow leaves took more than {debug_iteration_limit} iterations"
             );
         }
+    }
+
+    /// The edge to add after removing `edge` so that the contents of its
+    /// blocking node go back to its blocked node, or `None` if they stay.
+    fn returning_edge(
+        &self,
+        edge: &BorrowPcgEdge<'tcx>,
+        returned_by_wand: &mut HashSet<LocalLifetimeProjection<'tcx>>,
+    ) -> Option<BorrowPcgEdge<'tcx>> {
+        let local = |node: PcgNode<'tcx>| match node.as_local_node() {
+            Some(PcgNode::LifetimeProjection(rp)) => Some(rp),
+            _ => None,
+        };
+        let kind = match edge.kind() {
+            // A borrow's future edge out of a call's post-state: the call's
+            // wand needs the contents there.
+            BorrowPcgEdgeKind::BorrowFlow(flow) if flow.kind().is_future_from_borrow() => {
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+                    return None;
+                };
+                let blocked = flow.long().with_base(base);
+                if flow.short().is_future() || !self.is_wand_post_state(blocked) {
+                    return None;
+                }
+                BorrowFlowEdge::new(
+                    flow.short().into(),
+                    blocked,
+                    BorrowFlowEdgeKind::BorrowOutlives {
+                        regions_equal: true,
+                    },
+                )
+                .into()
+            }
+            // A call with a wand: its inputs hold what the wand returns.
+            BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_))) => {
+                let inputs = edge
+                    .blocked_nodes(self.ctxt)
+                    .filter_map(local)
+                    .collect::<Vec<_>>();
+                let outputs = edge
+                    .blocked_by_nodes(self.ctxt)
+                    .filter_map(|node| local(node.into()))
+                    .collect::<Vec<_>>();
+                // Something flows between places: into the result, or from one
+                // argument into another.
+                let has_wand = inputs.iter().any(|input| {
+                    outputs
+                        .iter()
+                        .any(|output| input.base().local() != output.base().local())
+                });
+                if has_wand {
+                    returned_by_wand.extend(inputs);
+                }
+                return None;
+            }
+            // A reborrow or expansion holding what a wand returned: the
+            // contents continue towards the lender.
+            BorrowPcgEdgeKind::BorrowFlow(flow) if returned_by_wand.contains(&flow.short()) => {
+                let returning = UnblockGraph::lender_again(edge)?;
+                returned_by_wand.extend(
+                    returning
+                        .blocked_by_nodes(self.ctxt)
+                        .filter_map(|n| local(n.into())),
+                );
+                return Some(returning);
+            }
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) if expansion
+                .expansion
+                .iter()
+                .any(|part| returned_by_wand.contains(part)) =>
+            {
+                returned_by_wand.insert(expansion.base);
+                return UnblockGraph::reassembly(edge);
+            }
+            _ => return None,
+        };
+        Some(BorrowPcgEdge::new(kind, edge.conditions().clone()))
+    }
+
+    /// Whether `node` is on the left side of a call's wand: a post-state that
+    /// another argument flows into.
+    fn is_wand_post_state(&self, node: LocalLifetimeProjection<'tcx>) -> bool {
+        let local = |node: PcgNode<'tcx>| match node.as_local_node() {
+            Some(PcgNode::LifetimeProjection(rp)) => Some(rp.base().local()),
+            _ => None,
+        };
+        let post_state = node.base().local();
+        self.pcg.borrow.graph.edges().any(|edge| {
+            matches!(
+                edge.kind(),
+                BorrowPcgEdgeKind::Coupled(PcgCoupledEdgeKind(FunctionCallOrLoop::FunctionCall(_)))
+            ) && edge
+                .blocked_by_nodes(self.ctxt)
+                .any(|output| output == PcgNode::LifetimeProjection(node))
+                && edge
+                    .blocked_nodes(self.ctxt)
+                    .any(|input| local(input).is_some_and(|l| l != post_state))
+        })
     }
 
     /// Cuts the delegations that keep a loan of `place` alive.
@@ -415,86 +543,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             true
         };
 
-        // The lifetime projections that hold what the caller is still owed,
-        // which are kept until the return, where consumers give it back by
-        // unblocking the caller's remote nodes: those a remote node depends
-        // on and from which a future node whose place has ended (is old or
-        // dead) is reachable, if it is a future node of an argument. The body
-        // no longer makes such a future node current, so killing them would
-        // lose what flows into it. A future node of another local, e.g. of a
-        // call's result that was moved out of, reaches the caller only
-        // through an argument's. A future node of a live place becomes
-        // current when the place is restored, which the nodes blocking it
-        // must not prevent.
-        let owed = {
-            let fg = self.pcg.borrow.graph.frozen_graph();
-            let reach = |start: PcgNode<'tcx>| {
-                let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
-                let mut todo = vec![start];
-                while let Some(node) = todo.pop() {
-                    for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
-                        for blocking in edge.blocked_by_nodes(ctxt) {
-                            let blocking: PcgNode<'tcx> = blocking.into();
-                            if reached.insert(blocking) {
-                                todo.push(blocking);
-                            }
-                        }
-                    }
-                }
-                reached
-            };
-            let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
-            let mut remote_locals: HashSet<mir::Local> = HashSet::default();
-            for node in fg.nodes(ctxt).iter() {
-                if let Ok(rp) = node.try_into_lifetime_projection()
-                    && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
-                        rp.base().maybe_remote_current_place()
-                {
-                    remote_locals.insert(remote.local);
-                    depended_on.extend(reach(*node));
-                }
-            }
-            let pending = depended_on
-                .iter()
-                .copied()
-                .filter(|node| match node.as_local_node() {
-                    Some(local @ PcgNode::LifetimeProjection(rp)) => {
-                        rp.is_future()
-                            && remote_locals.contains(&rp.base().local())
-                            && (rp.base().is_old() || ctxt.bc().is_dead(local.into(), location))
-                    }
-                    _ => false,
-                })
-                .collect::<HashSet<_>>();
-            // The pending nodes and those from which one is reachable, found by
-            // one search back from the pending nodes. Every node reachable from
-            // one in `depended_on` is in it, so its edges are all it takes.
-            let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
-            for &node in &depended_on {
-                for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
-                    for blocking in edge.blocked_by_nodes(ctxt) {
-                        blocks.entry(blocking.into()).or_default().push(node);
-                    }
-                }
-            }
-            let mut reaching = depended_on
-                .iter()
-                .copied()
-                .filter(|node| pending.contains(node))
-                .collect::<HashSet<_>>();
-            let mut todo = reaching.iter().copied().collect::<Vec<_>>();
-            while let Some(node) = todo.pop() {
-                for &blocked in blocks.get(&node).into_iter().flatten() {
-                    if reaching.insert(blocked) {
-                        todo.push(blocked);
-                    }
-                }
-            }
-            reaching
-                .into_iter()
-                .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
-                .collect::<HashSet<_>>()
-        };
+        let owed = self.owed_lifetime_projections();
 
         let should_kill_node = |p: LocalNode<'tcx>, fg: &FrozenGraphRef<'slf, 'tcx>| {
             let place = match p {
@@ -723,4 +772,136 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             })
             .collect()
     }
+}
+
+impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PlaceObtainer<'pcg, 'a, 'tcx, Ctxt> {
+    /// The lifetime projections that hold what the caller is still owed,
+    /// which are kept until the return, where consumers give it back by
+    /// unblocking the caller's remote nodes: those a remote node depends
+    /// on and from which a future node whose place has ended (is old or
+    /// dead) is reachable, if it is a future node of an argument. The body
+    /// no longer makes such a future node current, so killing them would
+    /// lose what flows into it. A future node of another local, e.g. of a
+    /// call's result that was moved out of, reaches the caller only
+    /// through an argument's. A future node of a live place becomes
+    /// current when the place is restored, which the nodes blocking it
+    /// must not prevent.
+    pub(crate) fn owed_lifetime_projections(&self) -> HashSet<PcgNode<'tcx>> {
+        let ctxt = self.ctxt;
+        let location = self.location();
+        let fg = self.pcg.borrow.graph.frozen_graph();
+        let reach = |start: PcgNode<'tcx>| {
+            let mut reached: HashSet<PcgNode<'tcx>> = HashSet::default();
+            let mut todo = vec![start];
+            while let Some(node) = todo.pop() {
+                for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                    for blocking in edge.blocked_by_nodes(ctxt) {
+                        let blocking: PcgNode<'tcx> = blocking.into();
+                        if reached.insert(blocking) {
+                            todo.push(blocking);
+                        }
+                    }
+                }
+            }
+            reached
+        };
+        // Also the nodes of another argument whose lifetime is behind a
+        // reference, which the caller sees after the return: `*x` after
+        // `*x = y` holds what the caller lent `y`.
+        let arg_count = ctxt.body().arg_count;
+        let visible_to = |remote: mir::Local, node: &PcgNode<'tcx>| {
+            let Some(PcgNode::LifetimeProjection(rp)) = node.as_local_node() else {
+                return false;
+            };
+            let local = rp.base().local();
+            local != remote
+                && rp.base().is_current()
+                && (1..=arg_count).contains(&local.as_usize())
+                && behind_reference(
+                    ctxt.body().local_decls[local].ty,
+                    rp.region::<GeneralizedLifetime<'tcx>, _>(ctxt),
+                    ctxt.tcx(),
+                )
+        };
+        let mut depended_on: HashSet<PcgNode<'tcx>> = HashSet::default();
+        let mut remote_locals: HashSet<mir::Local> = HashSet::default();
+        let mut visible: HashSet<PcgNode<'tcx>> = HashSet::default();
+        for node in fg.nodes(ctxt).iter() {
+            if let Ok(rp) = node.try_into_lifetime_projection()
+                && let Some(MaybeRemoteCurrentPlace::Remote(remote)) =
+                    rp.base().maybe_remote_current_place()
+            {
+                remote_locals.insert(remote.local);
+                let reached = reach(*node);
+                visible.extend(reached.iter().filter(|n| visible_to(remote.local, n)));
+                depended_on.extend(reached);
+            }
+        }
+        let pending = depended_on
+            .iter()
+            .copied()
+            .filter(|node| match node.as_local_node() {
+                Some(local @ PcgNode::LifetimeProjection(rp)) => {
+                    rp.is_future()
+                        && remote_locals.contains(&rp.base().local())
+                        && (rp.base().is_old() || ctxt.bc().is_dead(local.into(), location))
+                }
+                _ => false,
+            })
+            .collect::<HashSet<_>>();
+        let kept = |node: &PcgNode<'tcx>| pending.contains(node) || visible.contains(node);
+        // The kept nodes and those from which one is reachable, found by
+        // one search back from the kept nodes. Every node reachable from
+        // one in `depended_on` is in it, so its edges are all it takes.
+        let mut blocks: HashMap<PcgNode<'tcx>, Vec<PcgNode<'tcx>>> = HashMap::default();
+        for &node in &depended_on {
+            for edge in fg.get_edges_blocking(node, ctxt.bc_ctxt()) {
+                for blocking in edge.blocked_by_nodes(ctxt) {
+                    blocks.entry(blocking.into()).or_default().push(node);
+                }
+            }
+        }
+        let mut reaching = depended_on
+            .iter()
+            .copied()
+            .filter(kept)
+            .collect::<HashSet<_>>();
+        let mut todo = reaching.iter().copied().collect::<Vec<_>>();
+        while let Some(node) = todo.pop() {
+            for &blocked in blocks.get(&node).into_iter().flatten() {
+                if reaching.insert(blocked) {
+                    todo.push(blocked);
+                }
+            }
+        }
+        reaching
+            .into_iter()
+            .filter(|node| matches!(node, PcgNode::LifetimeProjection(_)))
+            .collect::<HashSet<_>>()
+    }
+}
+
+/// Whether `lifetime` occurs behind a reference in `ty`, where the caller sees
+/// what an argument of type `ty` holds after the call.
+fn behind_reference<'tcx>(
+    ty: ty::Ty<'tcx>,
+    lifetime: GeneralizedLifetime<'tcx>,
+    tcx: ty::TyCtxt<'tcx>,
+) -> bool {
+    ty.walk().any(|arg| {
+        let Some(ty) = arg.as_type() else {
+            return false;
+        };
+        let ty::TyKind::Ref(_, referent, _) = ty.kind() else {
+            return false;
+        };
+        referent.walk().any(|arg| match lifetime {
+            GeneralizedLifetime::Region(region) => arg
+                .as_region()
+                .is_some_and(|r| PcgRegion::from(r) == region),
+            GeneralizedLifetime::RegionsIn(opaque) => {
+                arg.as_type().is_some_and(|t| t == opaque.ty(tcx))
+            }
+        })
+    })
 }

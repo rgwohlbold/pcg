@@ -15,7 +15,10 @@ use crate::{
         },
         has_pcs_elem::{LabelLifetimeProjectionResult, PlaceLabeller},
         region_projection::{LifetimeProjectionLabel, PcgRegion},
-        visitor::{GeneralizedLifetime, OpaqueTy, extract_generalized_lifetimes},
+        visitor::{
+            GeneralizedLifetime, OpaqueTy, extract_generalized_lifetimes,
+            generalized_lifetime_occurrences,
+        },
     },
     coupling::CoupledEdgeKind,
     pcg::PcgNodeWithPlace,
@@ -43,7 +46,7 @@ use crate::{
     },
 };
 
-use crate::coupling::HyperEdge;
+use crate::{coupling::HyperEdge, pcg_validity_assert};
 
 #[derive(Clone)]
 pub struct DefinedFnSigShapeDataSource<'tcx> {
@@ -452,19 +455,24 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
         call_result_ty: ty::Ty<'tcx>,
         normalized_sig: &ty::FnSig<'tcx>,
     ) -> HashMap<GeneralizedLifetime<'tcx>, GeneralizedLifetime<'tcx>> {
-        use crate::borrow_pcg::visitor::extract_generalized_lifetimes;
         let mut map = HashMap::default();
-        for (call_ty, sig_ty) in call_tys.iter().zip(normalized_sig.inputs().iter()) {
-            let call_regions = extract_generalized_lifetimes(*call_ty, None);
-            let sig_regions = extract_generalized_lifetimes(*sig_ty, None);
-            for (call_r, sig_r) in call_regions.iter().zip(sig_regions.iter()) {
-                map.insert(*call_r, *sig_r);
-            }
-        }
-        let call_result_regions = extract_generalized_lifetimes(call_result_ty, None);
-        let sig_result_regions = extract_generalized_lifetimes(normalized_sig.output(), None);
-        for (call_r, sig_r) in call_result_regions.iter().zip(sig_result_regions.iter()) {
-            map.insert(*call_r, *sig_r);
+        let pairs = call_tys
+            .iter()
+            .copied()
+            .zip(normalized_sig.inputs().iter().copied())
+            .chain(std::iter::once((call_result_ty, normalized_sig.output())));
+        for (call_ty, sig_ty) in pairs {
+            // The signature is instantiated with the call's generic arguments,
+            // so both types have the same shape and the lifetimes at each
+            // position correspond, also where the signature repeats one, e.g.
+            // `&'a mut S<'a>` at `&'1 mut S<'2>`.
+            let call_regions = generalized_lifetime_occurrences(call_ty);
+            let sig_regions = generalized_lifetime_occurrences(sig_ty);
+            pcg_validity_assert!(
+                call_regions.len() == sig_regions.len(),
+                "the lifetimes of the call-site type {call_ty:?} and the signature's {sig_ty:?} do not line up"
+            );
+            map.extend(call_regions.into_iter().zip(sig_regions));
         }
         map
     }
@@ -589,8 +597,14 @@ impl<'a, 'tcx: 'a> DefinedFnCallShapeDataSource<'a, 'tcx> {
             .defined_fn_call
             .function_data
             .identity_fn_sig(ctxt.tcx());
-        let region_map =
-            Self::build_region_map(&call.call_arg_tys, call.call_result_ty, &normalized);
+        // The call-site types are normalized like the signature, e.g. an
+        // associated type of a revealed opaque type to the type it is.
+        let call_tys = (call.call_arg_tys.clone(), call.call_result_ty);
+        let (call_arg_tys, call_result_ty) = call
+            .defined_fn_call
+            .normalize(call_tys.clone(), ctxt)
+            .unwrap_or(call_tys);
+        let region_map = Self::build_region_map(&call_arg_tys, call_result_ty, &normalized);
         let norm_to_generalized_map = Self::build_norm_to_generalized_map(&normalized, &identity);
         Ok(Self {
             call,
@@ -1135,13 +1149,26 @@ impl<'tcx> DefinedFnCall<'tcx> {
     where
         'tcx: 'a,
     {
+        let subst_sig = self.function_data.fn_sig(ctxt.tcx(), self.caller_substs);
+        self.normalize(subst_sig, ctxt).unwrap()
+    }
+
+    /// Normalizes `value` in the caller's typing environment, like
+    /// [`Self::normalized_sig`].
+    pub(crate) fn normalize<'a, T: ty::TypeFoldable<ty::TyCtxt<'tcx>>>(
+        &self,
+        value: T,
+        ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
+    ) -> Result<T, ()>
+    where
+        'tcx: 'a,
+    {
         let caller_typing_env = ty::TypingEnv::post_analysis(ctxt.tcx(), self.caller_def_id)
             .with_post_analysis_normalized(ctxt.tcx());
         let (infcx, param_env) = ctxt
             .tcx()
             .infer_ctxt()
             .build_with_typing_env(caller_typing_env);
-        let subst_sig = self.function_data.fn_sig(ctxt.tcx(), self.caller_substs);
         // Pre-populate the inference context with region variables so that
         // their indices align with the borrow checker's `RegionVid`s.
         // Without this, `deeply_normalize` panics when it encounters region
@@ -1150,7 +1177,7 @@ impl<'tcx> DefinedFnCall<'tcx> {
         for _ in ctxt.bc_ctxt().borrow_checker().iter_region_vids() {
             infcx.next_region_var(RegionVariableOrigin::Misc(DUMMY_SP));
         }
-        deeply_normalize(&infcx, param_env, subst_sig).unwrap()
+        deeply_normalize(&infcx, param_env, value).map_err(|_| ())
     }
 }
 
