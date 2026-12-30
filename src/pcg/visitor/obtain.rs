@@ -325,6 +325,28 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 context,
             );
         }
+        if self
+            .pcg
+            .borrow
+            .graph
+            .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
+        {
+            self.record_and_apply_action(
+                BorrowPcgAction::fold_lifetime_projection(
+                    edge.clone(),
+                    format!("{context}: fold lifetime projection"),
+                )
+                .into(),
+            )?;
+        } else if self.pcg.borrow.graph.should_unfold_on_remove(edge.kind()) {
+            self.record_and_apply_action(
+                BorrowPcgAction::unfold_lifetime_projection(
+                    edge.clone(),
+                    format!("{context}: unfold lifetime projection"),
+                )
+                .into(),
+            )?;
+        }
         self.record_and_apply_action(
             BorrowPcgAction::remove_edge(edge.clone(), context.to_owned()).into(),
         )?;
@@ -733,6 +755,29 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         if !result.changed {
             return Ok(());
         }
+        let post_repack = match &action {
+            PcgAction::Borrow(borrow_action) => match &borrow_action.kind {
+                BorrowPcgActionKind::AddEdge { edge } => match edge.kind() {
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(
+                        BorrowPcgExpansion::LifetimeProjection(exp),
+                    ) if !exp.base.is_future() => {
+                        Some(BorrowPcgAction::unfold_lifetime_projection(
+                            edge.clone(),
+                            "unfold lifetime projection after adding expansion",
+                        ))
+                    }
+                    BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                        Some(BorrowPcgAction::fold_lifetime_projection(
+                            edge.clone(),
+                            "fold lifetime projection after adding aggregate",
+                        ))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            PcgAction::Owned(_) => None,
+        };
         #[cfg(feature = "visualization")]
         let location = self.location();
         #[cfg(feature = "visualization")]
@@ -754,6 +799,9 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 );
             }
             actions.push(AppliedAction::new(action, result));
+        }
+        if let Some(repack) = post_repack {
+            self.record_and_apply_action(repack.into())?;
         }
         Ok(())
     }

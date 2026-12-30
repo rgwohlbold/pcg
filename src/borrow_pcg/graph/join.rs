@@ -109,6 +109,7 @@ impl<'tcx> BorrowsGraph<'tcx> {
                     rp.try_to_local_node(ctxt.bc_ctxt())
             {
                 let orig_rp = local_rp.with_label(None, ctxt.bc_ctxt());
+                self.held.remove(&orig_rp);
                 self.filter_mut_edges(
                     |edge| {
                         edge.value
@@ -138,6 +139,7 @@ impl<'tcx> BorrowsGraph<'tcx> {
         for other_edge in other_graph.edges() {
             self.insert(other_edge.to_owned_edge(), ctxt);
         }
+        self.merge_held(other_graph, ctxt);
     }
 
     /// Finalize the merged graph, constructing a loop abstraction only after
