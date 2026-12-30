@@ -6,13 +6,14 @@ use crate::{
     HasSettings,
     borrow_pcg::{
         borrow_pcg_expansion::BorrowPcgExpansion,
-        edge_data::LabelNodePredicate,
+        edge_data::{LabelNodePredicate, NodeReplacement},
         state::{BorrowStateMutRef, BorrowsStateLike},
     },
     pcg::CapabilityKind,
     rustc_interface::middle::mir,
     utils::{
         CompilerCtxt, DebugCtxt, HasBorrowCheckerCtxt, HasCompilerCtxt, HasPlace, Place,
+        data_structures::HashSet,
         display::{DebugLines, DisplayWithCompilerCtxt},
         validity::HasValidityCheck,
     },
@@ -352,16 +353,24 @@ where
         capability: CapabilityKind,
         mut borrows: BorrowStateMutRef<'_, 'tcx>,
         ctxt: Ctxt,
-    ) where
+    ) -> HashSet<NodeReplacement<'tcx>>
+    where
         'tcx: 'a,
     {
         self.insert((*place).into(), capability, ctxt);
         if capability == CapabilityKind::Exclusive {
-            let predicate = LabelNodePredicate::all_future_postfixes(place);
-            borrows.label_lifetime_projections(&predicate, None, ctxt);
-            borrows
+            let renamed = borrows
                 .graph_mut()
-                .label_held_projections(&predicate, None, ctxt);
+                .label_lifetime_projections_and_report(
+                    &LabelNodePredicate::all_future_postfixes(place),
+                    None,
+                    ctxt,
+                )
+                .1;
+            borrows.graph_mut().rename_held(&renamed, ctxt);
+            renamed
+        } else {
+            HashSet::default()
         }
     }
 
