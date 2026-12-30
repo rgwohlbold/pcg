@@ -16,6 +16,7 @@ use crate::visualization::stmt_graphs;
 use crate::{
     AnalysisEngine,
     action::AppliedActions,
+    borrow_pcg::borrow_pcg_edge::BorrowPcgEdge,
     error::PcgError,
     r#loop::{LoopAnalysis, LoopId, LoopPlaceUsageAnalysis, PlaceUsages},
     pcg::{
@@ -389,6 +390,59 @@ impl<'a, 'tcx> PendingDataflowState<'a, 'tcx, AnalysisCtxt<'a, 'tcx>> {
                     SnapshotLocation::BeforeJoin(ctxt.block),
                     ctxt,
                 )?;
+            }
+
+            // A view of an owned place's lifetime projection that some
+            // predecessors have is added to the others, as `bridge` reports
+            // on their edges, so that the join has it on every path. Loop
+            // heads replay the expansions of their own state instead (see
+            // `bridge_loop_expansions`).
+            if !ctxt.body_analysis.is_loop_head(ctxt.block) {
+                let graphs = std::iter::once(&first)
+                    .chain(rest.iter())
+                    .map(|incoming| incoming.data.pcg.states.0.post_main.borrow.graph().clone())
+                    .collect::<Vec<_>>();
+                // A view that some predecessor lacks and cannot add (e.g.
+                // because it has the future node of the view's projection)
+                // is removed from the others, where they can remove it.
+                let mut unjoinable = Vec::new();
+                for incoming in std::iter::once(&first).chain(rest.iter()) {
+                    for graph in &graphs {
+                        for (kind, can_add) in incoming
+                            .data
+                            .pcg
+                            .states
+                            .0
+                            .post_main
+                            .lacked_lifetime_projection_views(graph, ctxt)
+                        {
+                            if !can_add && !unjoinable.contains(&kind) {
+                                unjoinable.push(kind);
+                            }
+                        }
+                    }
+                }
+                for incoming in std::iter::once(&mut first).chain(rest.iter_mut()) {
+                    let state = Rc::make_mut(&mut incoming.data.pcg.states.0.post_main);
+                    for edge in state
+                        .extra_lifetime_projection_views(|kind| unjoinable.contains(kind), ctxt)
+                    {
+                        state.borrow.graph.remove(edge.kind());
+                    }
+                    for graph in &graphs {
+                        for kind in state
+                            .missing_lifetime_projection_views(graph, ctxt)
+                            .into_iter()
+                            .filter(|kind| !unjoinable.contains(kind))
+                        {
+                            let conditions = state.borrow.validity_conditions.clone();
+                            state
+                                .borrow
+                                .graph
+                                .insert(BorrowPcgEdge::new(kind, conditions), ctxt);
+                        }
+                    }
+                }
             }
         }
 
