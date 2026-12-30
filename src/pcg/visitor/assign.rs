@@ -78,9 +78,6 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
         rvalue: &Rvalue<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
-        // The borrows assigned to `target` name its lifetimes as the place it is
-        // a part of does, whose lifetime projection holds them after a collapse.
-        let target = target.with_inherent_region(ctxt);
 
         // If `target` is a reference, then the dereferenced place technically
         // still retains its capabilities. However, because we currently only
