@@ -38,7 +38,12 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
         match action {
             PcgAction::Borrow(mut action) => {
                 if let BorrowPcgActionKind::RemoveEdge { edge } = &action.kind {
-                    if self.data.borrows.graph().should_fold_on_remove(edge.kind()) {
+                    if self
+                        .data
+                        .borrows
+                        .graph()
+                        .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
+                    {
                         let mut fold = BorrowPcgAction::fold_lifetime_projection(
                             edge.clone(),
                             "join: fold lifetime projection",

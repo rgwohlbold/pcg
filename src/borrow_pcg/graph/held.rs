@@ -15,7 +15,7 @@ use crate::{
         },
         validity_conditions::{ValidityConditionOps, ValidityConditions},
     },
-    pcg::PcgNode,
+    pcg::{PcgNode, PcgNodeLike},
     utils::{
         DebugCtxt, HasCompilerCtxt, Place,
         data_structures::{HashMap, HashSet},
@@ -136,37 +136,92 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
 
 impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     /// Whether removing `edge` should fold its lifetime-projection expansion
-    /// parts back into its base: all parts must still be held and the base must
-    /// not already be held (or `Future`).
-    pub(crate) fn should_fold_on_remove(&self, edge: &BorrowPcgEdgeKind<'tcx>) -> bool {
+    /// parts back into its base: all parts must still be held, the base must
+    /// not already be held (or `Future`), and an earlier-version base
+    /// (`exp.base.label().is_some()`) is only folded when an upstream call,
+    /// loop, or `InitialBorrows` demands it.
+    ///
+    /// Gating earlier-version bases on `is_demanded_by_abstraction` is
+    /// necessary because PCG removes dead earlier-version expansions eagerly
+    /// before other consumers in the same phase (`Unlabel ... FUTURE` for
+    /// `FromBorrow`, `RemoveEdge(Borrow)` / `GiveBack`, or `Fold aggregate`)
+    /// have consumed those parts; folding an undemanded earlier-version
+    /// expansion would steal the part's permission from its real consumer or
+    /// trap it in a dead snapshot that nothing unfolds.
+    pub(crate) fn should_fold_on_remove<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
+        &self,
+        edge: &BorrowPcgEdgeKind<'tcx>,
+        ctxt: Ctxt,
+    ) -> bool
+    where
+        'tcx: 'a,
+    {
         let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp)) =
             edge
         else {
             return false;
         };
-        !exp.base.is_future()
-            && !self.is_held(exp.base)
-            && exp.expansion().iter().all(|part| self.is_held(*part))
+        if exp.base.is_future() || self.is_held(exp.base) {
+            return false;
+        }
+        if !exp.expansion().iter().all(|part| self.is_held(*part)) {
+            return false;
+        }
+        exp.base.label().is_none() || self.is_demanded_by_abstraction(exp.base, ctxt)
     }
 
-    /// Whether removing `edge` should unfold a lifetime projection back into
-    /// its source(s) because the target/short projection is still held.
-    pub(crate) fn should_unfold_on_remove(&self, edge: &BorrowPcgEdgeKind<'tcx>) -> bool {
-        match edge {
-            BorrowPcgEdgeKind::Aggregate(aggregate) => self.is_held(aggregate.target()),
-            BorrowPcgEdgeKind::BorrowFlow(flow)
-                if matches!(
-                    flow.kind(),
-                    BorrowFlowEdgeKind::BorrowOutlives {
-                        regions_equal: true
-                    }
-                ) =>
-            {
-                self.is_held(flow.short())
-                    && to_local_lp(flow.long()).is_some_and(|src| !self.is_held(src))
+    /// Whether `node` holds contents demanded by an upstream call (`Coupled`),
+    /// loop (`Abstraction`), or caller (`InitialBorrows`), following expansions
+    /// and assignments.
+    fn is_demanded_by_abstraction<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
+        &self,
+        node: LocalLifetimeProjection<'tcx>,
+        ctxt: Ctxt,
+    ) -> bool
+    where
+        'tcx: 'a,
+    {
+        let mut seen = HashSet::default();
+        let mut todo = vec![PcgNode::LifetimeProjection(node)];
+        while let Some(node) = todo.pop() {
+            if !seen.insert(node) {
+                continue;
             }
-            _ => false,
+            for edge in self.edges_blocked_by(node, ctxt) {
+                match edge.kind() {
+                    BorrowPcgEdgeKind::Abstraction(_) | BorrowPcgEdgeKind::Coupled(_) => {
+                        return true;
+                    }
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if matches!(flow.kind(), BorrowFlowEdgeKind::InitialBorrows) =>
+                    {
+                        return true;
+                    }
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(expansion) => {
+                        todo.push(expansion.base());
+                    }
+                    BorrowPcgEdgeKind::BorrowFlow(flow)
+                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_)) =>
+                    {
+                        todo.extend(
+                            edge.blocked_nodes(ctxt)
+                                .filter_map(|source| source.try_to_local_node(ctxt)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
+        false
+    }
+
+    /// Whether removing `edge` should unfold an aggregate's target lifetime
+    /// projection back into its operand sources because the target is still held.
+    pub(crate) fn should_unfold_on_remove(&self, edge: &BorrowPcgEdgeKind<'tcx>) -> bool {
+        matches!(
+            edge,
+            BorrowPcgEdgeKind::Aggregate(aggregate) if self.is_held(aggregate.target())
+        )
     }
 
     pub(crate) fn merge_held<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx>>(
@@ -314,19 +369,6 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                     if let Some(local_src) = to_local_lp(src) {
                         self.insert_held(local_src, vc.clone(), ctxt);
                     }
-                }
-            }
-            BorrowPcgEdgeKind::BorrowFlow(flow)
-                if matches!(
-                    flow.kind(),
-                    BorrowFlowEdgeKind::BorrowOutlives {
-                        regions_equal: true
-                    }
-                ) =>
-            {
-                self.remove_held(flow.short());
-                if let Some(src) = to_local_lp(flow.long()) {
-                    self.insert_held(src, vc.clone(), ctxt);
                 }
             }
             _ => {}
