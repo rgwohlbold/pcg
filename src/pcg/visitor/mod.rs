@@ -20,7 +20,10 @@ use crate::{
         triple::TripleWalker,
         visitor::upgrade::AdjustCapabilityReason,
     },
-    rustc_interface::middle::mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+    rustc_interface::{
+        VariantIdx,
+        middle::mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+    },
     utils::{data_structures::HashSet, display::DisplayWithCompilerCtxt},
 };
 
@@ -304,31 +307,42 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         Ok(())
     }
 
-    /// Connects aggregate operand projections `sources` to `target`: adds one
-    /// [`AggregateEdge`] per lifetime projection of `target` from the sources
-    /// that outlive it, and redirects each source's future edges into `target`.
+    /// Connects aggregate operand projections `sources` (each paired with its
+    /// operand index) to `target`: adds one [`AggregateEdge`] per lifetime
+    /// projection of `target` from the sources that outlive it (recording
+    /// `variant` for enums), and redirects each source's future edges into
+    /// `target`.
     fn connect_aggregate(
         &mut self,
-        sources: &[LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>],
+        sources: &[(
+            LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
+            usize,
+        )],
+        variant: Option<VariantIdx>,
         target: Place<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         for target_proj in target.lifetime_projections(self.ctxt) {
             let outliving = sources
                 .iter()
-                .filter(|source_proj| {
+                .filter(|(source_proj, _)| {
                     self.outlives_generalized(
                         source_proj.region(ctxt.ctxt()),
                         target_proj.region(ctxt.ctxt()),
                     )
                 })
-                .map(|source_proj| source_proj.to_pcg_lifetime_projection())
+                .map(|(source_proj, operand_index)| {
+                    (
+                        source_proj.to_pcg_lifetime_projection(),
+                        Some(*operand_index),
+                    )
+                })
                 .collect::<Vec<_>>();
             if !outliving.is_empty() {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            AggregateEdge::new(outliving, target_proj.into()).into(),
+                            AggregateEdge::new(outliving, variant, target_proj.into()).into(),
                             self.pcg.borrow.validity_conditions.clone(),
                         ),
                         "connect_aggregate",
@@ -337,7 +351,7 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                 )?;
             }
         }
-        for source_proj in sources {
+        for (source_proj, _) in sources {
             self.redirect_future_edges_into(*source_proj, target)?;
         }
         Ok(())

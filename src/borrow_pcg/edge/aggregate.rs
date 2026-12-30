@@ -20,6 +20,7 @@ use crate::{
         },
     },
     pcg::{PcgNode, PcgNodeLike},
+    rustc_interface::VariantIdx,
     utils::{
         DebugCtxt, HasBorrowCheckerCtxt, PcgPlace, Place,
         data_structures::HashSet,
@@ -41,19 +42,59 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AggregateEdge<'tcx, P = Place<'tcx>> {
     sources: Vec<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>>,
+    /// For each source, the index of the operand of the assigned aggregate
+    /// it is a lifetime projection of (case 1), or `None` for a part of a
+    /// collapsed place (case 2), whose place says which part it is.
+    operand_indices: Vec<Option<usize>>,
+    /// For an assigned enum value (case 1), the variant it was assigned, whose
+    /// fields the operand indices refer to.
+    variant: Option<VariantIdx>,
     target: LocalLifetimeProjection<'tcx, P>,
 }
 
 impl<'tcx, P: Copy> AggregateEdge<'tcx, P> {
     pub(crate) fn new(
-        sources: Vec<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>>,
+        sources: Vec<(
+            LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>,
+            Option<usize>,
+        )>,
+        variant: Option<VariantIdx>,
         target: LocalLifetimeProjection<'tcx, P>,
     ) -> Self {
-        Self { sources, target }
+        let (sources, operand_indices) = sources.into_iter().unzip();
+        Self {
+            sources,
+            operand_indices,
+            variant,
+            target,
+        }
     }
 
     pub fn sources(&self) -> &[LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>] {
         &self.sources
+    }
+
+    /// The lifetime projections of the parts, each with the index of the
+    /// aggregate's operand it is a lifetime projection of, if the edge is for
+    /// an assigned aggregate.
+    pub fn sources_with_operand_indices(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx, P>>,
+            Option<usize>,
+        ),
+    > + '_ {
+        self.sources
+            .iter()
+            .copied()
+            .zip(self.operand_indices.iter().copied())
+    }
+
+    /// For an assigned enum value, the variant it was assigned, whose fields
+    /// the operand indices refer to.
+    pub fn variant(&self) -> Option<VariantIdx> {
+        self.variant
     }
 
     pub fn target(&self) -> LocalLifetimeProjection<'tcx, P> {
@@ -128,7 +169,15 @@ where
         }
         let target = self.target.rebase();
         let prev_len = self.sources.len();
-        self.sources.retain(|source| *source != target);
+        let mut idx = 0;
+        while idx < self.sources.len() {
+            if self.sources[idx] == target {
+                self.sources.remove(idx);
+                self.operand_indices.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
         if self.sources.is_empty() {
             return LabelLifetimeProjectionResult::ShouldCollapse;
         }
