@@ -1,6 +1,11 @@
 use crate::{
-    action::PcgAction,
-    borrow_pcg::state::{BorrowStateMutRef, BorrowsStateLike},
+    action::{BorrowPcgAction, PcgAction},
+    borrow_pcg::{
+        action::BorrowPcgActionKind,
+        borrow_pcg_expansion::BorrowPcgExpansion,
+        edge::kind::BorrowPcgEdgeKind,
+        state::{BorrowStateMutRef, BorrowsStateLike},
+    },
     error::PcgError,
     owned_pcg::{LocalExpansions, RepackOp, join::data::JoinOwnedData},
     pcg::{
@@ -9,7 +14,9 @@ use crate::{
         place_capabilities::PlaceCapabilities,
     },
     rustc_interface::middle::mir,
-    utils::{CompilerCtxt, Place, SnapshotLocation, data_structures::HashSet},
+    utils::{
+        CompilerCtxt, HasBorrowCheckerCtxt, Place, SnapshotLocation, data_structures::HashSet,
+    },
 };
 
 pub(crate) type JoinCtxt<'a, 'tcx> = CompilerCtxtWithSettings<'a, 'tcx>;
@@ -30,9 +37,71 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
     fn apply_action(&mut self, action: PcgAction<'tcx>) -> Result<(), PcgError> {
         match action {
             PcgAction::Borrow(action) => {
-                self.data
-                    .borrows
-                    .apply_action(action.clone(), self.data.capabilities, self.ctxt);
+                if let BorrowPcgActionKind::RemoveEdge { edge } = &action.kind {
+                    if self
+                        .data
+                        .borrows
+                        .graph()
+                        .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
+                    {
+                        self.data.borrows.apply_action(
+                            BorrowPcgAction::fold_lifetime_projection(
+                                edge.clone(),
+                                "join: fold lifetime projection",
+                            ),
+                            self.data.capabilities,
+                            self.ctxt,
+                        );
+                    } else if self
+                        .data
+                        .borrows
+                        .graph()
+                        .should_unfold_on_remove(edge.kind())
+                    {
+                        self.data.borrows.apply_action(
+                            BorrowPcgAction::unfold_lifetime_projection(
+                                edge.clone(),
+                                "join: unfold lifetime projection",
+                            ),
+                            self.data.capabilities,
+                            self.ctxt,
+                        );
+                    }
+                }
+                let result = self.data.borrows.apply_action(
+                    action.clone(),
+                    self.data.capabilities,
+                    self.ctxt,
+                );
+                if result.changed
+                    && let BorrowPcgActionKind::AddEdge { edge } = &action.kind
+                {
+                    match edge.kind() {
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(exp),
+                        ) if !exp.base.is_future() => {
+                            self.data.borrows.apply_action(
+                                BorrowPcgAction::unfold_lifetime_projection(
+                                    edge.clone(),
+                                    "join: unfold lifetime projection",
+                                ),
+                                self.data.capabilities,
+                                self.ctxt,
+                            );
+                        }
+                        BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
+                            self.data.borrows.apply_action(
+                                BorrowPcgAction::fold_lifetime_projection(
+                                    edge.clone(),
+                                    "join: fold lifetime projection",
+                                ),
+                                self.data.capabilities,
+                                self.ctxt,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             }
             PcgAction::Owned(action) => match action.kind {
                 RepackOp::Collapse(collapse) => {

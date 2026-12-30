@@ -28,7 +28,7 @@ use crate::{
 
 use super::{
     borrow_pcg_edge::{BlockedNode, BorrowPcgEdge, BorrowPcgEdgeRef},
-    graph::BorrowsGraph,
+    graph::{BorrowsGraph, held::HeldEdgeUpdate},
     validity_conditions::{PathCondition, ValidityConditions},
 };
 use crate::{
@@ -203,12 +203,16 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
     ) -> ApplyActionResult
     where
         'tcx: 'a,
-        EdgeKind: LabelEdgePlaces<'tcx, Ctxt, P> + Eq + std::hash::Hash,
+        EdgeKind: LabelEdgePlaces<'tcx, Ctxt, P>
+            + HeldEdgeUpdate<'tcx, Ctxt, P, VC>
+            + Eq
+            + std::hash::Hash,
         VC: ValidityConditionOps<Ctxt>,
         PcgNodeWithPlace<'tcx, P>: DisplayWithCtxt<Ctxt>,
     {
         let state = self.as_mut_ref();
         let replacements = state.graph.label_place(place, reason, labeller, ctxt);
+        EdgeKind::on_rename(state.graph, &replacements, ctxt);
         // If in a join we don't want to change capabilities because this will
         // essentially be handled by the join logic.
         // See 69_http_header_map.rs
@@ -277,9 +281,12 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
         EdgeKind: EdgeData<'tcx, Ctxt, P>
             + LabelEdgePlaces<'tcx, Ctxt, P>
             + LabelEdgeLifetimeProjections<'tcx, Ctxt, P>
+            + HeldEdgeUpdate<'tcx, Ctxt, P, VC>
             + DisplayWithCtxt<Ctxt>
+            + Clone
             + Eq
             + std::hash::Hash,
+        VC: Clone,
         MaybeRemotePlace<'tcx, P>: DisplayWithCtxt<Ctxt>,
     {
         match action.kind {
@@ -292,11 +299,9 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     // panic!("Capability should have been updated")
                 }
                 if restore.capability() == CapabilityKind::Exclusive {
-                    self.label_lifetime_projections(
-                        &LabelNodePredicate::all_future_postfixes(restore_place),
-                        None,
-                        ctxt,
-                    );
+                    let predicate = LabelNodePredicate::all_future_postfixes(restore_place);
+                    self.label_lifetime_projections(&predicate, None, ctxt);
+                    EdgeKind::on_label_lp(self.graph_mut(), &predicate, None, ctxt);
                 }
                 ApplyActionResult::changed_no_display()
             }
@@ -327,7 +332,7 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     capabilities,
                     ctxt,
                 ),
-            BorrowPcgActionKind::RemoveEdge(edge) => {
+            BorrowPcgActionKind::RemoveEdge { edge } => {
                 let removed = self.remove(&edge.value, capabilities, ctxt);
                 // A client replays this action against its own copy of the
                 // graph, so the edge must be in the graph exactly as named.
@@ -337,18 +342,40 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
                     "RemoveEdge of an edge that is not in the graph: {}",
                     edge.value.display_string(ctxt)
                 );
+                if removed {
+                    edge.value
+                        .on_remove_edge(self.graph_mut(), &edge.conditions, ctxt);
+                }
                 ApplyActionResult::from_changed(removed)
             }
             BorrowPcgActionKind::AddEdge { edge } => {
-                ApplyActionResult::from_changed(self.graph_mut().insert(edge, ctxt))
+                let changed = self.graph_mut().insert(edge.clone(), ctxt);
+                if changed {
+                    edge.value
+                        .on_add_edge(self.graph_mut(), &edge.conditions, ctxt);
+                }
+                ApplyActionResult::from_changed(changed)
+            }
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => {
+                edge.value
+                    .on_fold_lp(self.graph_mut(), &edge.conditions, ctxt);
+                ApplyActionResult::changed_no_display()
+            }
+            BorrowPcgActionKind::UnfoldLifetimeProjection { edge } => {
+                edge.value
+                    .on_unfold_lp(self.graph_mut(), &edge.conditions, ctxt);
+                ApplyActionResult::changed_no_display()
+            }
+            BorrowPcgActionKind::ReplaceEdge { old, new } => {
+                let removed = self.remove(&old.value, capabilities, ctxt);
+                let inserted = self.graph_mut().insert(new, ctxt);
+                ApplyActionResult::from_changed(removed || inserted)
             }
             BorrowPcgActionKind::LabelLifetimeProjection(action) => {
                 let predicate = map_label_predicate(action.predicate());
-                ApplyActionResult::from_changed(self.label_lifetime_projections(
-                    &predicate,
-                    action.label(),
-                    ctxt,
-                ))
+                let changed = self.label_lifetime_projections(&predicate, action.label(), ctxt);
+                EdgeKind::on_label_lp(self.graph_mut(), &predicate, action.label(), ctxt);
+                ApplyActionResult::from_changed(changed)
             }
         }
     }
@@ -574,6 +601,8 @@ impl<'a, 'tcx> BorrowsState<'a, 'tcx> {
             region,
             ctxt,
         );
+        let assigned_lp = borrow_edge.assigned_lifetime_projection(ctxt.ctxt());
+        let is_mut = borrow_edge.is_mut();
         assert!(self.graph.insert(
             BorrowPcgEdge::new(
                 BorrowPcgEdgeKind::Borrow(borrow_edge),
@@ -581,6 +610,10 @@ impl<'a, 'tcx> BorrowsState<'a, 'tcx> {
             ),
             ctxt.ctxt()
         ));
+        if is_mut {
+            self.graph
+                .insert_held(assigned_lp, self.validity_conditions.clone(), ctxt.ctxt());
+        }
 
         if let BorrowKind::Mut {
             kind: MutBorrowKind::Default | MutBorrowKind::ClosureCapture,

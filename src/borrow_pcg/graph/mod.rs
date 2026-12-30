@@ -1,6 +1,7 @@
 //! Defines the Borrow PCG Graph
 pub(crate) mod aliases;
 pub(crate) mod frozen;
+pub(crate) mod held;
 pub(crate) mod join;
 pub(crate) mod loop_abstraction;
 pub(crate) mod materialize;
@@ -12,7 +13,7 @@ use crate::{
     borrow_pcg::{
         edge_data::{LabelEdgeLifetimeProjections, LabelNodePredicate},
         has_pcs_elem::LabelLifetimeProjectionResult,
-        region_projection::LifetimeProjectionLabel,
+        region_projection::{LifetimeProjectionLabel, LocalLifetimeProjection},
         validity_conditions::ValidityConditionOps,
     },
     coupling::PcgCoupledEdgeKind,
@@ -48,6 +49,7 @@ use crate::coupling::{MaybeCoupledEdgeKind, MaybeCoupledEdges, PcgCoupledEdges};
 #[derive(Clone, Debug)]
 pub struct BorrowsGraph<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC = ValidityConditions> {
     pub(crate) edges: HashMap<EdgeKind, VC>,
+    pub(crate) held: HashMap<LocalLifetimeProjection<'tcx>, VC>,
     _marker: PhantomData<&'tcx ()>,
 }
 
@@ -55,6 +57,7 @@ impl<EdgeKind, VC> Default for BorrowsGraph<'_, EdgeKind, VC> {
     fn default() -> Self {
         Self {
             edges: HashMap::default(),
+            held: HashMap::default(),
             _marker: PhantomData,
         }
     }
@@ -314,6 +317,7 @@ impl<'tcx> BorrowsGraph<'tcx> {
         );
         BorrowsGraph {
             edges,
+            held: self.held.clone(),
             _marker: PhantomData,
         }
     }

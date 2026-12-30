@@ -1,10 +1,12 @@
 //! Data structures and algorithms related to [`UnblockGraph`].
 use std::marker::PhantomData;
 
-use derive_more::From;
-
 use crate::{
-    borrow_pcg::borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+    borrow_pcg::{
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeRef},
+        borrow_pcg_expansion::BorrowPcgExpansion,
+        edge::kind::BorrowPcgEdgeKind,
+    },
     error::PcgInternalError,
     utils::{HasBorrowCheckerCtxt, data_structures::HashSet},
 };
@@ -25,35 +27,37 @@ pub struct UnblockGraph<'tcx, Edge = UnblockEdge<'tcx>> {
     _marker: PhantomData<&'tcx ()>,
 }
 
-/// An action that removes an edge from the Borrow PCG
-#[derive(Clone, Debug, Eq, PartialEq, From)]
-pub struct BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
-    pub(super) edge: Edge,
-    _marker: PhantomData<&'tcx ()>,
+/// An action in an [`UnblockGraph`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BorrowPcgUnblockAction<'tcx, Edge = BorrowPcgEdge<'tcx>> {
+    RemoveEdge(Edge, PhantomData<&'tcx ()>),
+    FoldLifetimeProjection(Edge),
+    UnfoldLifetimeProjection(Edge),
 }
 
 impl<Edge> BorrowPcgUnblockAction<'_, Edge> {
     pub fn new(edge: Edge) -> Self {
-        Self {
-            edge,
-            _marker: PhantomData,
-        }
+        Self::RemoveEdge(edge, PhantomData)
     }
     pub fn edge(&self) -> &Edge {
-        &self.edge
+        match self {
+            Self::RemoveEdge(edge, _)
+            | Self::FoldLifetimeProjection(edge)
+            | Self::UnfoldLifetimeProjection(edge) => edge,
+        }
     }
 }
 
-impl<'tcx, Edge: std::fmt::Debug + Clone + Eq + std::hash::Hash> UnblockGraph<'tcx, Edge> {
+impl<'tcx> UnblockGraph<'tcx> {
     /// Returns an ordered list of actions to unblock the edges in the graph.
     /// This is essentially a topological sort of the edges.
     pub fn actions<'a, Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         self,
         ctxt: Ctxt,
-    ) -> Result<Vec<BorrowPcgUnblockAction<'tcx, Edge>>, PcgInternalError>
+    ) -> Result<Vec<BorrowPcgUnblockAction<'tcx>>, PcgInternalError>
     where
         'tcx: 'a,
-        Edge: EdgeData<'tcx, Ctxt>,
+        UnblockEdge<'tcx>: EdgeData<'tcx, Ctxt>,
     {
         let mut edges = self.edges;
         let mut actions = vec![];
@@ -61,12 +65,29 @@ impl<'tcx, Edge: std::fmt::Debug + Clone + Eq + std::hash::Hash> UnblockGraph<'t
         while !edges.is_empty() {
             let mut to_keep = edges.clone();
 
-            let should_kill_edge = |edge: &Edge| {
+            let should_kill_edge = |edge: &UnblockEdge<'tcx>| {
                 edge.blocked_by_nodes(ctxt)
                     .all(|node| edges.iter().all(|e| !e.blocks_node(node.into(), ctxt)))
             };
             for edge in &edges {
                 if should_kill_edge(edge) {
+                    match edge.kind() {
+                        BorrowPcgEdgeKind::BorrowPcgExpansion(
+                            BorrowPcgExpansion::LifetimeProjection(exp),
+                        ) if exp.base.label().is_none() => {
+                            actions
+                                .push(BorrowPcgUnblockAction::FoldLifetimeProjection(edge.clone()));
+                        }
+                        BorrowPcgEdgeKind::Aggregate(aggregate)
+                            if aggregate.target().label().is_none()
+                                && aggregate.target().base().is_current() =>
+                        {
+                            actions.push(BorrowPcgUnblockAction::UnfoldLifetimeProjection(
+                                edge.clone(),
+                            ));
+                        }
+                        _ => {}
+                    }
                     actions.push(BorrowPcgUnblockAction::new(edge.clone()));
                     to_keep.remove(edge);
                 }

@@ -22,6 +22,8 @@ impl<'tcx> BorrowsGraph<'tcx> {
     pub(crate) fn filter_for_path(&mut self, path: &[BasicBlock], ctxt: CompilerCtxt<'_, 'tcx>) {
         self.edges
             .retain(|_, conditions| conditions.valid_for_path(path, ctxt.body()));
+        self.held
+            .retain(|_, conditions| conditions.valid_for_path(path, ctxt.body()));
     }
 }
 
@@ -53,6 +55,9 @@ impl<'tcx, EdgeKind> BorrowsGraph<'tcx, EdgeKind> {
             if f(conditions) {
                 changed = true;
             }
+        }
+        for conditions in self.held.values_mut() {
+            let _ = f(conditions);
         }
         changed
     }

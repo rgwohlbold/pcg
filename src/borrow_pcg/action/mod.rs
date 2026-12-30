@@ -83,7 +83,38 @@ impl<'tcx, EdgeKind, P> BorrowPcgAction<'tcx, EdgeKind, P> {
         context: impl Into<DisplayOutput>,
     ) -> Self {
         BorrowPcgAction {
-            kind: BorrowPcgActionKind::RemoveEdge(edge),
+            kind: BorrowPcgActionKind::RemoveEdge { edge },
+            debug_info: Some(context.into()),
+        }
+    }
+
+    pub(crate) fn fold_lifetime_projection(
+        edge: BorrowPcgEdge<'tcx, EdgeKind>,
+        context: impl Into<DisplayOutput>,
+    ) -> Self {
+        BorrowPcgAction {
+            kind: BorrowPcgActionKind::FoldLifetimeProjection { edge },
+            debug_info: Some(context.into()),
+        }
+    }
+
+    pub(crate) fn unfold_lifetime_projection(
+        edge: BorrowPcgEdge<'tcx, EdgeKind>,
+        context: impl Into<DisplayOutput>,
+    ) -> Self {
+        BorrowPcgAction {
+            kind: BorrowPcgActionKind::UnfoldLifetimeProjection { edge },
+            debug_info: Some(context.into()),
+        }
+    }
+
+    pub(crate) fn replace_edge(
+        old: BorrowPcgEdge<'tcx, EdgeKind>,
+        new: BorrowPcgEdge<'tcx, EdgeKind>,
+        context: impl Into<DisplayOutput>,
+    ) -> Self {
+        BorrowPcgAction {
+            kind: BorrowPcgActionKind::ReplaceEdge { old, new },
             debug_info: Some(context.into()),
         }
     }
@@ -365,9 +396,28 @@ pub enum BorrowPcgActionKind<
     /// symbolic-execution based Prusti purification already performs some
     /// filtering on edges based on validity conditions and might want to ignore
     /// removal actions for edges that it already ignored.
-    RemoveEdge(BorrowPcgEdge<'tcx, EdgeKind, VC>),
+    RemoveEdge {
+        edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+    },
     AddEdge {
         edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+    },
+    /// Fold a lifetime projection's permissions from the parts/operands of
+    /// `edge` into its base/target.
+    FoldLifetimeProjection {
+        edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+    },
+    /// Unfold a lifetime projection's permissions from the base/target of
+    /// `edge` into its parts/operands.
+    UnfoldLifetimeProjection {
+        edge: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+    },
+    /// Replace `old` by `new`, which states the same relationship under other
+    /// names, e.g. a borrow whose reference was moved into another place. No
+    /// permissions move.
+    ReplaceEdge {
+        old: BorrowPcgEdge<'tcx, EdgeKind, VC>,
+        new: BorrowPcgEdge<'tcx, EdgeKind, VC>,
     },
 }
 
@@ -420,12 +470,29 @@ impl<'a, 'tcx: 'a, Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>, EdgeKind: DisplayWithCt
                 restore_capability.display_output(ctxt, mode)
             }
             BorrowPcgActionKind::LabelPlace(action) => action.display_output(ctxt, mode),
-            BorrowPcgActionKind::RemoveEdge(edge) => DisplayOutput::join(
+            BorrowPcgActionKind::RemoveEdge { edge } => DisplayOutput::join(
                 vec!["Remove Edge".into(), edge.display_output(ctxt, mode)],
                 &DisplayOutput::SPACE,
             ),
             BorrowPcgActionKind::AddEdge { edge } => DisplayOutput::join(
                 vec!["Add Edge".into(), edge.display_output(ctxt, mode)],
+                &DisplayOutput::SPACE,
+            ),
+            BorrowPcgActionKind::FoldLifetimeProjection { edge } => DisplayOutput::join(
+                vec!["Fold".into(), edge.display_output(ctxt, mode)],
+                &DisplayOutput::SPACE,
+            ),
+            BorrowPcgActionKind::UnfoldLifetimeProjection { edge } => DisplayOutput::join(
+                vec!["Unfold".into(), edge.display_output(ctxt, mode)],
+                &DisplayOutput::SPACE,
+            ),
+            BorrowPcgActionKind::ReplaceEdge { old, new } => DisplayOutput::join(
+                vec![
+                    "Replace Edge".into(),
+                    old.display_output(ctxt, mode),
+                    "by".into(),
+                    new.display_output(ctxt, mode),
+                ],
                 &DisplayOutput::SPACE,
             ),
         }

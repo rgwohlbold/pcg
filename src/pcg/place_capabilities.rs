@@ -357,11 +357,11 @@ where
     {
         self.insert((*place).into(), capability, ctxt);
         if capability == CapabilityKind::Exclusive {
-            borrows.label_lifetime_projections(
-                &LabelNodePredicate::all_future_postfixes(place),
-                None,
-                ctxt,
-            );
+            let predicate = LabelNodePredicate::all_future_postfixes(place);
+            borrows.label_lifetime_projections(&predicate, None, ctxt);
+            borrows
+                .graph_mut()
+                .label_held_projections(&predicate, None, ctxt);
         }
     }
 
