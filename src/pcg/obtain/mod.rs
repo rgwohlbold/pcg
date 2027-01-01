@@ -336,15 +336,12 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                         for node in &rp_expansion {
                             if let Some(place) = node.base.as_current_place() {
                                 let labeller = SetLabel(self.prev_snapshot_location());
-                                let renamed = self.borrows_state().graph.label_place(
+                                self.borrows_state().graph.label_place(
                                     (*place).into(),
                                     LabelPlaceReason::Collapse,
                                     &labeller,
                                     ctxt,
                                 );
-                                self.borrows_state()
-                                    .graph
-                                    .rename_held(&renamed, ctxt.bc_ctxt());
                             }
                         }
                         self.apply_action(
@@ -638,15 +635,12 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
         for node in expansion {
             if let Some(place) = node.base.as_current_place() {
                 let labeller = SetLabel(self.prev_snapshot_location());
-                let renamed = self.borrows_state().graph.label_place(
+                self.borrows_state().graph.label_place(
                     (*place).into(),
                     LabelPlaceReason::Collapse,
                     &labeller,
                     ctxt,
                 );
-                self.borrows_state()
-                    .graph
-                    .rename_held(&renamed, ctxt.bc_ctxt());
                 let mut node = *node;
                 let mut replacements = HashSet::default();
                 node.label_place_conditionally(

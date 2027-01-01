@@ -3,7 +3,7 @@ use crate::{
         action::LabelPlaceReason,
         edge::kind::BorrowPcgEdgeKind,
         edge_data::{LabelEdgePlaces, NodeReplacement},
-        graph::Conditioned,
+        graph::{Conditioned, held::HeldEdgeUpdate},
         has_pcs_elem::PlaceLabeller,
         validity_conditions::{PathCondition, ValidityConditionOps, ValidityConditions},
     },
@@ -123,6 +123,10 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
         self.edges = new_edges;
         changed
     }
+
+    /// Labels `place` in the edges and in the held lifetime projections, and
+    /// returns the nodes this renames. A held projection need not be a node of
+    /// any edge.
     pub(crate) fn label_place<P: PcgPlace<'tcx, Ctxt>, Ctxt: Copy>(
         &mut self,
         place: P,
@@ -131,7 +135,10 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
         ctxt: Ctxt,
     ) -> HashSet<NodeReplacement<'tcx, P>>
     where
-        EdgeKind: LabelEdgePlaces<'tcx, Ctxt, P> + Eq + std::hash::Hash,
+        EdgeKind: LabelEdgePlaces<'tcx, Ctxt, P>
+            + HeldEdgeUpdate<'tcx, Ctxt, P, VC>
+            + Eq
+            + std::hash::Hash,
         VC: ValidityConditionOps<Ctxt>,
     {
         let mut all_replacements = HashSet::default();
@@ -144,6 +151,10 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
             },
             ctxt,
         );
+        all_replacements.extend(EdgeKind::held_labelled_with_place(
+            self, place, reason, labeller, ctxt,
+        ));
+        EdgeKind::on_rename(self, &all_replacements, ctxt);
         all_replacements
     }
 }

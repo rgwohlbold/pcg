@@ -215,7 +215,6 @@ pub(crate) trait BorrowsStateLike<'tcx, EdgeKind = BorrowPcgEdgeKind<'tcx>, VC =
     {
         let state = self.as_mut_ref();
         let replacements = state.graph.label_place(place, reason, labeller, ctxt);
-        EdgeKind::on_rename(state.graph, &replacements, ctxt);
         // If in a join we don't want to change capabilities because this will
         // essentially be handled by the join logic.
         // See 69_http_header_map.rs
