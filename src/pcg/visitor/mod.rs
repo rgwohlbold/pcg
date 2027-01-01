@@ -379,7 +379,18 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                     )
                 })
                 .collect::<Vec<_>>();
-            if !matching.is_empty() {
+            if matching.is_empty() {
+                self.record_and_apply_action(
+                    BorrowPcgAction::fold_lifetime_projection(
+                        BorrowPcgEdge::new(
+                            AggregateEdge::new(Vec::new(), variant, target_proj.into()).into(),
+                            self.pcg.borrow.validity_conditions.clone(),
+                        ),
+                        "connect_aggregate: fold empty lifetime projection",
+                    )
+                    .into(),
+                )?;
+            } else {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
