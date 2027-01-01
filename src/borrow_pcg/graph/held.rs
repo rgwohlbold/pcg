@@ -15,7 +15,8 @@ use crate::{
         },
         validity_conditions::{ValidityConditionOps, ValidityConditions},
     },
-    pcg::{PcgNode, PcgNodeLike},
+    pcg::{PcgNode, PcgNodeLike, ctxt::HasSettings},
+    pcg_validity_assert,
     utils::{
         DebugCtxt, HasCompilerCtxt, Place,
         data_structures::{HashMap, HashSet},
@@ -36,7 +37,7 @@ pub(crate) trait HeldEdgeUpdate<'tcx, Ctxt, P, VC>: Sized {
     );
 }
 
-impl<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>
+impl<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt + HasSettings<'a>>
     HeldEdgeUpdate<'tcx, Ctxt, Place<'tcx>, ValidityConditions> for BorrowPcgEdgeKind<'tcx>
 {
     fn on_add_edge(
@@ -309,7 +310,10 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         }
     }
 
-    pub(crate) fn update_held_for_fold_lp<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
+    pub(crate) fn update_held_for_fold_lp<
+        'a,
+        Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt + HasSettings<'a>,
+    >(
         &mut self,
         edge: &BorrowPcgEdgeKind<'tcx>,
         vc: &ValidityConditions,
@@ -320,7 +324,12 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         match edge {
             BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp)) => {
                 for &part in exp.expansion() {
-                    self.remove_held(part);
+                    let removed = self.remove_held(part).is_some();
+                    pcg_validity_assert!(
+                        removed || is_behind_shared_ref(part, ctxt),
+                        [ctxt],
+                        "FoldLifetimeProjection part not held: {part:?} in {exp:?}"
+                    );
                 }
                 self.insert_held(exp.base, vc.clone(), ctxt);
             }
@@ -341,7 +350,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
 
     pub(crate) fn update_held_for_unfold_lp<
         'a,
-        Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt,
+        Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt + HasSettings<'a>,
     >(
         &mut self,
         edge: &BorrowPcgEdgeKind<'tcx>,
@@ -364,7 +373,13 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 }
             }
             BorrowPcgEdgeKind::Aggregate(aggregate) => {
-                self.remove_held(aggregate.target());
+                let removed = self.remove_held(aggregate.target()).is_some();
+                pcg_validity_assert!(
+                    removed || is_behind_shared_ref(aggregate.target(), ctxt),
+                    [ctxt],
+                    "UnfoldLifetimeProjection aggregate target not held: {:?} in {aggregate:?}",
+                    aggregate.target()
+                );
                 for &src in aggregate.sources() {
                     if let Some(local_src) = to_local_lp(src) {
                         self.insert_held(local_src, vc.clone(), ctxt);
