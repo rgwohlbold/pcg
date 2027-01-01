@@ -9,6 +9,7 @@ use crate::{
             borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
         },
         region_projection::{LifetimeProjection, PcgLifetimeProjectionLike, PlaceOrConst},
+        visitor::generalized_lifetime_occurrences,
     },
     owned_pcg::{ExpandedPlace, RepackExpand},
     pcg::{
@@ -22,7 +23,10 @@ use crate::{
     },
     rustc_interface::{
         VariantIdx,
-        middle::mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+        middle::{
+            mir::{self, Location, Operand, Rvalue, Statement, Terminator},
+            ty,
+        },
     },
     utils::{data_structures::HashSet, display::DisplayWithCompilerCtxt},
 };
@@ -309,11 +313,11 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
 
     /// Connects aggregate operand projections `sources` (each paired with its
     /// operand index) to `target`: adds one [`AggregateEdge`] per lifetime
-    /// projection of `target` from the sources that outlive it (recording
-    /// `variant` for enums), and redirects each source's future edges into
-    /// `target`.
+    /// projection of `target` from the operand projections that correspond to
+    /// it structurally, and redirects each source's future edges into `target`.
     fn connect_aggregate(
         &mut self,
+        kind: &mir::AggregateKind<'tcx>,
         sources: &[(
             LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
             usize,
@@ -323,13 +327,50 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         for target_proj in target.lifetime_projections(self.ctxt) {
-            let outliving = sources
+            let target_region = target_proj.region(ctxt.ctxt());
+            let matching = sources
                 .iter()
-                .filter(|(source_proj, _)| {
-                    self.outlives_generalized(
-                        source_proj.region(ctxt.ctxt()),
-                        target_proj.region(ctxt.ctxt()),
-                    )
+                .filter(|(source_proj, operand_index)| {
+                    let source_region = source_proj.region(ctxt.ctxt());
+                    let field_ty = if let Some(into) =
+                        self.aggregate_operand_place(kind, target, *operand_index)
+                    {
+                        into.ty(ctxt).ty
+                    } else {
+                        match (kind, target.ty(ctxt).ty.kind()) {
+                            (mir::AggregateKind::Array(_), ty::TyKind::Array(elem_ty, _)) => {
+                                *elem_ty
+                            }
+                            (mir::AggregateKind::Adt(_, _, _, _, Some(field_idx)), _) => target
+                                .project_deeper(
+                                    mir::ProjectionElem::Field(*field_idx, ctxt.tcx().types.unit),
+                                    ctxt,
+                                )
+                                .unwrap()
+                                .ty(ctxt)
+                                .ty,
+                            _ => unreachable!(
+                                "unexpected aggregate kind {kind:?} for target type {:?}",
+                                target.ty(ctxt).ty
+                            ),
+                        }
+                    };
+                    let PlaceOrConst::Place(place) = source_proj.base() else {
+                        unreachable!("aggregate operand projection has a place base")
+                    };
+                    let src_occ = generalized_lifetime_occurrences(place.place().ty(ctxt).ty);
+                    let dst_occ = generalized_lifetime_occurrences(field_ty);
+                    assert_eq!(
+                        src_occ.len(),
+                        dst_occ.len(),
+                        "aggregate operand type {:?} and field type {:?} have different lifetime occurrences",
+                        place.place().ty(ctxt).ty,
+                        field_ty
+                    );
+                    src_occ
+                        .iter()
+                        .zip(&dst_occ)
+                        .any(|(&s, &d)| s == source_region && d == target_region)
                 })
                 .map(|(source_proj, operand_index)| {
                     (
@@ -338,11 +379,11 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                     )
                 })
                 .collect::<Vec<_>>();
-            if !outliving.is_empty() {
+            if !matching.is_empty() {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            AggregateEdge::new(outliving, variant, target_proj.into()).into(),
+                            AggregateEdge::new(matching, variant, target_proj.into()).into(),
                             self.pcg.borrow.validity_conditions.clone(),
                         ),
                         "connect_aggregate",
