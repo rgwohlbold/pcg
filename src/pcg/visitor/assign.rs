@@ -127,7 +127,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     }
                     _ => None,
                 };
-                self.connect_aggregate(&sources, variant, target)?;
+                self.connect_aggregate(kind, &sources, variant, target)?;
                 for (operand_index, field) in fields.iter().enumerate() {
                     if let Operand::Move(moved) = field
                         && let Some(into) =
@@ -262,7 +262,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
     /// of `kind` assigned to `target` is in: its field of `target`, of the
     /// variant for an enum. `None` for the element of an array or a union's
     /// field.
-    fn aggregate_operand_place(
+    pub(super) fn aggregate_operand_place(
         &self,
         kind: &mir::AggregateKind<'tcx>,
         target: Place<'tcx>,
