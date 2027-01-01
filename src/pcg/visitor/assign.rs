@@ -253,6 +253,20 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     .into(),
                 )?;
             }
+            Rvalue::Repeat(..) => {
+                for target_proj in target.lifetime_projections(self.ctxt) {
+                    self.record_and_apply_action(
+                        BorrowPcgAction::fold_lifetime_projection(
+                            BorrowPcgEdge::new(
+                                AggregateEdge::new(Vec::new(), None, target_proj.into()).into(),
+                                self.pcg.borrow.validity_conditions.clone(),
+                            ),
+                            "assign_repeat: fold empty lifetime projection",
+                        )
+                        .into(),
+                    )?;
+                }
+            }
             _ => {}
         }
         Ok(())
