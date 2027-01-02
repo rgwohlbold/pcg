@@ -15,7 +15,8 @@ use crate::{
     },
     pcg::{CapabilityKind, PcgNodeType},
     utils::{
-        DebugRepr, HasBorrowCheckerCtxt, PcgNodeComponent, PcgPlace, Place, SnapshotLocation,
+        DebugRepr, HasBorrowCheckerCtxt, PcgNodeComponent, PcgPlace, Place, PrefixRelation,
+        SnapshotLocation,
         data_structures::HashSet,
         display::{DisplayOutput, DisplayWithCtxt, OutputMode},
         maybe_old::MaybeLabelledPlace,
@@ -249,6 +250,25 @@ impl LabelPlaceReason {
         let mut result = edge.label_blocked_by_places(&predicate, labeller, ctxt);
         result.extend(edge.label_blocked_places(&predicate, labeller, ctxt));
         result
+    }
+
+    /// Whether labelling `place` for this reason labels the held lifetime
+    /// projections of `candidate`. The exceptions that [`Self::apply_to_edge`]
+    /// makes for the nodes of some edges don't apply: what is held belongs to
+    /// the value that the label ends.
+    pub(crate) fn applies_to_held<P: Copy + Eq + PrefixRelation>(
+        self,
+        place: P,
+        candidate: P,
+    ) -> bool {
+        match self {
+            LabelPlaceReason::Collapse => candidate == place,
+            LabelPlaceReason::StorageDead
+            | LabelPlaceReason::MoveOut
+            | LabelPlaceReason::JoinOwnedReadAndWriteCapabilities
+            | LabelPlaceReason::Write
+            | LabelPlaceReason::JoinLoop => place.is_prefix_of(candidate),
+        }
     }
 }
 

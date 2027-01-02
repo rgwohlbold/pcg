@@ -2,6 +2,7 @@ use std::collections::hash_map;
 
 use crate::{
     borrow_pcg::{
+        action::LabelPlaceReason,
         borrow_pcg_edge::BorrowPcgEdge,
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
@@ -9,6 +10,7 @@ use crate::{
             kind::BorrowPcgEdgeKind,
         },
         edge_data::{EdgeData, NodeReplacement},
+        has_pcs_elem::{LabelPlace, PlaceLabeller},
         region_projection::{
             LifetimeProjection, LifetimeProjectionLabel, LocalLifetimeProjection,
             PcgLifetimeProjectionBase,
@@ -35,6 +37,15 @@ pub(crate) trait HeldEdgeUpdate<'tcx, Ctxt, P, VC>: Sized {
         replacements: &HashSet<NodeReplacement<'tcx, P>>,
         ctxt: Ctxt,
     );
+    /// The renames of the held lifetime projections that labelling `place`
+    /// labels.
+    fn held_labelled_with_place(
+        graph: &BorrowsGraph<'tcx, Self, VC>,
+        place: P,
+        reason: LabelPlaceReason,
+        labeller: &impl PlaceLabeller<'tcx, Ctxt, P>,
+        ctxt: Ctxt,
+    ) -> HashSet<NodeReplacement<'tcx, P>>;
 }
 
 impl<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt + HasSettings<'a>>
@@ -84,6 +95,26 @@ impl<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt + HasSetti
         ctxt: Ctxt,
     ) {
         graph.rename_held(replacements, ctxt);
+    }
+
+    fn held_labelled_with_place(
+        graph: &BorrowsGraph<'tcx, Self, ValidityConditions>,
+        place: Place<'tcx>,
+        reason: LabelPlaceReason,
+        labeller: &impl PlaceLabeller<'tcx, Ctxt>,
+        ctxt: Ctxt,
+    ) -> HashSet<NodeReplacement<'tcx>> {
+        graph
+            .held
+            .keys()
+            .filter(|lp| reason.applies_to_held(place, lp.base.place()))
+            .filter_map(|lp| {
+                let mut labelled = *lp;
+                labelled
+                    .label_place(labeller, ctxt)
+                    .then(|| NodeReplacement::new(lp.to_pcg_node(ctxt), labelled.to_pcg_node(ctxt)))
+            })
+            .collect()
     }
 }
 
