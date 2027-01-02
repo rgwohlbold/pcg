@@ -390,6 +390,16 @@ impl<Kind: RegionIdxMarker> FunctionShape<Kind> {
         self.edges.iter().copied()
     }
 
+    /// The lifetime projections of the result that no input flows into.
+    pub(crate) fn result_projections_without_inputs(
+        &self,
+    ) -> impl Iterator<Item = FunctionShapeOutput<Kind>> + '_ {
+        self.outputs.iter().copied().filter(|output| {
+            matches!(output.base, ArgIdxOrResult::Result)
+                && self.edges.iter().all(|edge| edge.output != *output)
+        })
+    }
+
     #[must_use]
     pub fn take_inputs_and_outputs(
         self,
