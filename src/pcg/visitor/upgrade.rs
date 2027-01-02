@@ -178,17 +178,38 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         )
                         .into(),
                     )?;
-                    // If the place is owned, we will never regain access to it,
-                    // therefore future nodes aren't necessary
-                    if current.as_borrowed_place(self.ctxt).is_some() {
-                        let future_rp = current_rp.with_placeholder_label(self.ctxt);
+                    let future_rp = current_rp.with_placeholder_label(self.ctxt);
+                    self.record_and_apply_action(
+                        BorrowPcgAction::add_edge(
+                            BorrowPcgEdge::new(
+                                BorrowFlowEdge::new(
+                                    labelled_rp.into(),
+                                    future_rp.into(),
+                                    BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf),
+                                )
+                                .into(),
+                                self.pcg.borrow.validity_conditions.clone(),
+                            ),
+                            "remove_read_permission_upwards_and_label_rps",
+                        )
+                        .into(),
+                    )?;
+                    for expansion_node in expansion_nodes {
+                        // If the expansion isn't labelled, it is likely a sibling RO of the place gaining exclusive capability
+                        // so we connect to its current version
+                        // Otherwise if its labelled we connect to its placeholder version
+                        let to_connect = if expansion_node.label().is_none() {
+                            expansion_node.into()
+                        } else {
+                            expansion_node.with_placeholder_label(self.ctxt).into()
+                        };
                         self.record_and_apply_action(
                             BorrowPcgAction::add_edge(
                                 BorrowPcgEdge::new(
                                     BorrowFlowEdge::new(
-                                        labelled_rp.into(),
+                                        to_connect,
                                         future_rp.into(),
-                                        BorrowFlowEdgeKind::Future(FutureEdgeKind::ToFutureSelf),
+                                        BorrowFlowEdgeKind::Future(FutureEdgeKind::FromExpansion),
                                     )
                                     .into(),
                                     self.pcg.borrow.validity_conditions.clone(),
@@ -197,33 +218,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                             )
                             .into(),
                         )?;
-                        for expansion_node in expansion_nodes {
-                            // If the expansion isn't labelled, it is likely a sibling RO of the place gaining exclusive capability
-                            // so we connect to its current version
-                            // Otherwise if its labelled we connect to its placeholder version
-                            let to_connect = if expansion_node.label().is_none() {
-                                expansion_node.into()
-                            } else {
-                                expansion_node.with_placeholder_label(self.ctxt).into()
-                            };
-                            self.record_and_apply_action(
-                                BorrowPcgAction::add_edge(
-                                    BorrowPcgEdge::new(
-                                        BorrowFlowEdge::new(
-                                            to_connect,
-                                            future_rp.into(),
-                                            BorrowFlowEdgeKind::Future(
-                                                FutureEdgeKind::FromExpansion,
-                                            ),
-                                        )
-                                        .into(),
-                                        self.pcg.borrow.validity_conditions.clone(),
-                                    ),
-                                    "remove_read_permission_upwards_and_label_rps",
-                                )
-                                .into(),
-                            )?;
-                        }
                     }
                 }
             }
