@@ -16,18 +16,19 @@ use crate::{
         },
         edge_data::EdgeData,
         graph::{
-            Conditioned, frozen::FrozenGraphRef, held::is_behind_shared_ref,
+            BorrowsGraph, Conditioned, frozen::FrozenGraphRef, held::is_behind_shared_ref,
             loop_abstraction::MaybeRemoteCurrentPlace,
         },
         region_projection::{
             LifetimeProjectionLabel, LocalLifetimeProjection, PcgRegion, PlaceOrConst,
         },
         unblock_graph::UnblockGraph,
+        validity_conditions::ValidityConditions,
     },
     coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
-        CapabilityKind, PcgNode, PcgRefLike,
+        CapabilityKind, MaybeHasLocation, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
     rustc_interface::middle::{mir, ty},
@@ -106,8 +107,19 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             // longer in the graph as it was. A deref removal, which labels the
             // dereferenced place, is a round of its own.
             if round.is_empty() {
+                self.end_values(&mut removed_edges)?;
                 round = self.identify_leaf_edges_to_remove(for_place);
                 round.reverse();
+                // A borrow stored in an ended value is given back by
+                // `end_values`, unless nothing else can be removed.
+                let (stored, other): (Vec<_>, Vec<_>) = round.into_iter().partition(|action| {
+                    matches!(
+                        action,
+                        RemovalAction::RemoveOtherEdge(edge, _)
+                            if self.ended_value_storing(edge.kind()).is_some()
+                    )
+                });
+                round = if other.is_empty() { stored } else { other };
             }
             let Some(action) = self.next_removal(&mut round) else {
                 if let Some(edge) = self.held_expansion_of_collapsed_place() {
@@ -192,6 +204,253 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 "Packing old and dead borrow leaves took more than {debug_iteration_limit} iterations"
             );
         }
+    }
+
+    /// For a mutable borrow whose reference is stored in a part of a value that
+    /// has ended: the lifetime projection of that value, which holds the
+    /// reference.
+    fn ended_value_storing(
+        &self,
+        edge: &BorrowPcgEdgeKind<'tcx>,
+    ) -> Option<LocalLifetimeProjection<'tcx>> {
+        let BorrowPcgEdgeKind::Borrow(borrow) = edge else {
+            return None;
+        };
+        if !borrow.is_mut() || borrow.holder()? == borrow.assigned_ref() {
+            return None;
+        }
+        let ctxt = self.ctxt;
+        // What a labelled projection held can have been returned to the
+        // current one since.
+        let labelled = borrow.assigned_lifetime_projection(ctxt);
+        let value = [labelled, labelled.with_label(None, ctxt)]
+            .into_iter()
+            .find(|node| self.pcg.borrow.graph.is_held(*node))?;
+        (value.base().is_old()
+            || ctxt
+                .bc()
+                .is_dead(PcgNode::LifetimeProjection(value).into(), self.location()))
+        .then_some(value)
+    }
+
+    /// The borrows whose references are stored in the ended value `value`, or
+    /// `None` if it cannot give them back yet: while it is lent itself, or one
+    /// of the references is in use.
+    fn borrows_to_give_back(
+        &self,
+        value: LocalLifetimeProjection<'tcx>,
+    ) -> Option<Vec<BorrowPcgEdge<'tcx>>> {
+        let ctxt = self.ctxt.bc_ctxt();
+        let graph = &self.pcg.borrow.graph;
+        let is_lent = graph
+            .edges_blocking(PcgNode::LifetimeProjection(value.into()), ctxt)
+            .any(|edge| {
+                !matches!(
+                    edge.kind,
+                    BorrowPcgEdgeKind::BorrowFlow(flow) if flow.kind().is_future_from_borrow()
+                )
+            });
+        if is_lent {
+            return None;
+        }
+        graph
+            .edges()
+            .filter(|edge| self.ended_value_storing(edge.kind) == Some(value))
+            .map(|edge| {
+                let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind else {
+                    unreachable!()
+                };
+                graph
+                    .edges_blocking(borrow.assigned_ref().into(), ctxt)
+                    .next()
+                    .is_none()
+                    .then(|| edge.to_owned_edge())
+            })
+            .collect()
+    }
+
+    /// Gives back the borrows stored in the ended values that can do so.
+    fn end_values(&mut self, removed_edges: &mut Vec<BorrowPcgEdge<'tcx>>) -> Result<(), PcgError> {
+        loop {
+            let next = self.pcg.borrow.graph.edges().find_map(|edge| {
+                let value = self.ended_value_storing(edge.kind)?;
+                Some((value, self.borrows_to_give_back(value)?))
+            });
+            let Some((value, borrows)) = next else {
+                return Ok(());
+            };
+            self.end_value(value, borrows, removed_edges)?;
+        }
+    }
+
+    /// Gives back `borrows`, all those whose references are stored in parts of
+    /// the ended value `value`. `value` is expanded down to all the references
+    /// once, they give back their borrows, and only then the expansions are
+    /// removed: after that `value` holds nothing.
+    fn end_value(
+        &mut self,
+        value: LocalLifetimeProjection<'tcx>,
+        borrows: Vec<BorrowPcgEdge<'tcx>>,
+        removed_edges: &mut Vec<BorrowPcgEdge<'tcx>>,
+    ) -> Result<(), PcgError> {
+        let reason = "give back the borrows stored in an ended value";
+        // The same borrow can be blocked by a labelled projection of the value
+        // on some paths and by the current one on others. These edges become
+        // one, for all those paths.
+        let mut stored = Vec::new();
+        for edge in borrows {
+            let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
+                unreachable!()
+            };
+            let borrow = borrow.held_by(value.base(), value.label());
+            let blocked_by_value =
+                BorrowPcgEdge::new(borrow.clone().into(), edge.conditions().clone());
+            if blocked_by_value != edge {
+                self.record_and_apply_action(
+                    BorrowPcgAction::replace_edge(edge, blocked_by_value, reason).into(),
+                )?;
+            }
+            if !stored.contains(&borrow) {
+                stored.push(borrow);
+            }
+        }
+        let conditions = self.pcg.borrow.graph.held[&value].clone();
+        let mut expansions = Vec::new();
+        for borrow in &mut stored {
+            let to_reference;
+            (to_reference, *borrow) = BorrowsGraph::expansions_to_stored_reference(
+                borrow,
+                &conditions,
+                self.ctxt.bc_ctxt(),
+            )?;
+            self.add_expansions_of_ended_value(to_reference, &mut expansions, reason)?;
+            self.redirect_future_edges_to_stored_reference(borrow, &conditions, &mut expansions)?;
+        }
+        let given_back = stored
+            .into_iter()
+            .map(|borrow| {
+                let kind = borrow.into();
+                let conditions = self.pcg.borrow.graph.edges[&kind].clone();
+                BorrowPcgEdge::new(kind, conditions)
+            })
+            .collect::<Vec<_>>();
+        for edge in &given_back {
+            self.record_and_apply_action(
+                BorrowPcgAction::remove_edge(edge.clone(), reason.to_owned()).into(),
+            )?;
+        }
+        self.remove_expansions_to_stored_reference(&expansions, reason)?;
+        for edge in &given_back {
+            self.update_unblocked_node_capabilities_and_remove_placeholder_projections(
+                edge.kind(),
+            )?;
+            self.weaken_places_with_dead_lifetime_projections(edge.kind())?;
+        }
+        removed_edges.extend(given_back);
+        Ok(())
+    }
+
+    /// Adds those of `new` that are not in `expansions` yet to the graph and to
+    /// `expansions`.
+    fn add_expansions_of_ended_value(
+        &mut self,
+        new: Vec<BorrowPcgEdge<'tcx>>,
+        expansions: &mut Vec<BorrowPcgEdge<'tcx>>,
+        reason: &'static str,
+    ) -> Result<(), PcgError> {
+        for expansion in new {
+            if !expansions.contains(&expansion) {
+                self.record_and_apply_action(
+                    BorrowPcgAction::add_edge(expansion.clone(), reason).into(),
+                )?;
+                expansions.push(expansion);
+            }
+        }
+        Ok(())
+    }
+
+    /// The edges `v -> x|'b at FUTURE`, for a `borrow` of `x` whose reference is
+    /// stored in a part of `v`'s place, state that `x` gets its contents back
+    /// from `v`. Makes them start at the reference, of which `x` gets them back.
+    /// `v` can already be expanded towards the reference: then the ended value
+    /// is a part of it. For lifetimes other than the reference's, `v` is another
+    /// projection, which is expanded as well if it holds anything.
+    fn redirect_future_edges_to_stored_reference(
+        &mut self,
+        borrow: &BorrowEdge<'tcx>,
+        conditions: &ValidityConditions,
+        expansions: &mut Vec<BorrowPcgEdge<'tcx>>,
+    ) -> Result<(), PcgError> {
+        let reason = "the contents of a borrowed place are given back by the stored reference";
+        let reference = borrow.assigned_ref();
+        let future_edges = self
+            .pcg
+            .borrow
+            .graph
+            .edges()
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind else {
+                    return None;
+                };
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+                    return None;
+                };
+                let from = flow.long().with_base(base);
+                (flow.kind().is_future_from_borrow()
+                    && flow.short().base() == borrow.blocked_place()
+                    && from.base().location() == borrow.holder()?.location()
+                    && from.base().place().is_prefix_of(reference.place()))
+                .then(|| (from, *flow, edge.to_owned_edge()))
+            })
+            .collect::<Vec<_>>();
+        for (from, flow, edge) in future_edges {
+            let mut node = from;
+            while let Some(part) = self.expanded_part_towards(node, reference.place()) {
+                node = part;
+            }
+            if self.pcg.borrow.graph.is_held(node) {
+                let to_reference;
+                (to_reference, node) = BorrowsGraph::expansions_to_part(
+                    node,
+                    reference.place(),
+                    conditions,
+                    self.ctxt.bc_ctxt(),
+                )?;
+                self.add_expansions_of_ended_value(to_reference, expansions, reason)?;
+            }
+            if node == from {
+                continue;
+            }
+            let redirected = BorrowPcgEdge::new(
+                BorrowFlowEdge::new(node.into(), flow.short(), flow.kind()).into(),
+                edge.conditions().clone(),
+            );
+            self.record_and_apply_action(
+                BorrowPcgAction::replace_edge(edge, redirected, reason).into(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The part of `node` that `part` is a part of, if `node` is expanded.
+    fn expanded_part_towards(
+        &self,
+        node: LocalLifetimeProjection<'tcx>,
+        part: Place<'tcx>,
+    ) -> Option<LocalLifetimeProjection<'tcx>> {
+        self.pcg.borrow.graph.edges().find_map(|edge| {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind
+            else {
+                return None;
+            };
+            expansion
+                .expansion()
+                .iter()
+                .find(|next| expansion.base == node && next.base().place().is_prefix_of(part))
+                .copied()
+        })
     }
 
     /// Whether `edge` is an expansion to fold on removal because its parts hold

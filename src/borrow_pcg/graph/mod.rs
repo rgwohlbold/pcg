@@ -354,26 +354,43 @@ impl<'tcx> BorrowsGraph<'tcx> {
         conditions: &ValidityConditions,
         ctxt: CompilerCtxt<'_, 'tcx>,
     ) -> Result<(Vec<BorrowPcgEdge<'tcx>>, BorrowEdge<'tcx>), PcgError> {
-        let mut borrow = borrow.clone();
+        if !borrow.is_mut() || borrow.holder().is_none() {
+            return Ok((vec![], borrow.clone()));
+        }
+        let (expansions, node) = Self::expansions_to_part(
+            borrow.assigned_lifetime_projection(ctxt),
+            borrow.assigned_ref().place(),
+            conditions,
+            ctxt,
+        )?;
+        Ok((expansions, borrow.held_by(node.base(), node.label())))
+    }
+
+    /// The expansions of `node` down to the lifetime projection of `part`, a
+    /// part of `node`'s place, one level each, and that projection. They end
+    /// before a dereference, and at the last projection that has `node`'s
+    /// lifetime.
+    pub(crate) fn expansions_to_part(
+        mut node: LocalLifetimeProjection<'tcx>,
+        part: Place<'tcx>,
+        conditions: &ValidityConditions,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Result<(Vec<BorrowPcgEdge<'tcx>>, LocalLifetimeProjection<'tcx>), PcgError> {
         let mut expansions = vec![];
-        while borrow.is_mut()
-            && let Some(holder) = borrow.holder()
-        {
-            let reference = borrow.assigned_ref().place();
-            let place = holder.place();
-            if place.projection.len() >= reference.projection.len()
-                || !place.is_prefix_of(reference)
+        loop {
+            let place = node.base().place();
+            if place.projection.len() >= part.projection.len()
+                || !place.is_prefix_of(part)
                 || matches!(
-                    reference.projection[place.projection.len()],
+                    part.projection[place.projection.len()],
                     mir::ProjectionElem::Deref
                 )
             {
                 break;
             }
-            let node = borrow.assigned_lifetime_projection(ctxt);
             let region: GeneralizedLifetime<'tcx> = node.region(ctxt);
             let Some(place_expansion) = place
-                .expand_one_level(reference, ctxt)?
+                .expand_one_level(part, ctxt)?
                 .place_expansion_for_region(region, ctxt)
             else {
                 break;
@@ -383,9 +400,9 @@ impl<'tcx> BorrowsGraph<'tcx> {
                 .into_iter()
                 .map(|elem| node.project_deeper(elem, ctxt))
                 .collect::<Result<Vec<_>, _>>()?;
-            let Some(part) = parts
+            let Some(next) = parts
                 .iter()
-                .find(|part| part.base().place().is_prefix_of(reference))
+                .find(|next| next.base().place().is_prefix_of(part))
                 .copied()
             else {
                 break;
@@ -399,9 +416,9 @@ impl<'tcx> BorrowsGraph<'tcx> {
                 .into(),
                 conditions.clone(),
             ));
-            borrow = borrow.held_by(part.base(), part.label());
+            node = next;
         }
-        Ok((expansions, borrow))
+        Ok((expansions, node))
     }
 
     /// The replacements that make the held mutable borrows blocked by `nodes`
