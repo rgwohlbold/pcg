@@ -242,43 +242,47 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     }
 
     /// Connects `source_proj` to each lifetime projection of `target` that its
-    /// region outlives. The future edges of `source_proj` move to the one of
-    /// these projections whose region equals the source's, or else to the
-    /// first. For `w = Wrap { inner: s }` with `s: &'a mut &'b T`, the future
+    /// region outlives. What `source_proj` holds and its future edges move to
+    /// only one of them (see `target_of_contents`). For `w = Wrap { inner: s }` with `s: &'a mut &'b T`, the future
     /// edges of `s|'b` go to `w|'b`, not to `w|'a`: `w|'a` holds the outer
     /// borrow, and its end must not wait for them.
     ///
     /// A projection whose borrows move along (see `borrows_moved_along`) gets no
-    /// edge: what it holds passes to `target` for good.
+    /// edge: what it holds passes to `target` for good. `kind` gives the kind of
+    /// an edge by whether what `source_proj` holds passes along it.
     fn connect_outliving_projections(
         &mut self,
         source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
         target: Place<'tcx>,
         moved_along: &[MovedBorrow<'tcx>],
-        kind: impl Fn(GeneralizedLifetime<'tcx>) -> BorrowFlowEdgeKind<'tcx>,
+        kind: impl Fn(bool) -> BorrowFlowEdgeKind<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         let source_region = source_proj.region(ctxt.ctxt());
         let source = source_proj.to_pcg_lifetime_projection();
         let borrows_move_along = moved_along.iter().any(|moved| moved.is_passed_on(source));
+        let contents_target = self.target_of_contents(source_region, target);
         for target_proj in target.lifetime_projections(self.ctxt) {
             let target_region = target_proj.region(ctxt.ctxt());
             if !self.outlives_generalized(source_region, target_region) {
                 continue;
             }
+            let passes_contents = contents_target == Some(target_proj);
             if borrows_move_along {
-                let conditions = self.pcg.borrow.validity_conditions.clone();
-                self.pcg.borrow.graph.move_held(
-                    source,
-                    target_proj.into(),
-                    conditions,
-                    ctxt.bc_ctxt(),
-                );
+                if passes_contents {
+                    let conditions = self.pcg.borrow.validity_conditions.clone();
+                    self.pcg.borrow.graph.move_held(
+                        source,
+                        target_proj.into(),
+                        conditions,
+                        ctxt.bc_ctxt(),
+                    );
+                }
             } else {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            BorrowFlowEdge::new(source, target_proj.into(), kind(target_region))
+                            BorrowFlowEdge::new(source, target_proj.into(), kind(passes_contents))
                                 .into(),
                             self.pcg.borrow.validity_conditions.clone(),
                         ),
@@ -291,9 +295,30 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         self.redirect_future_edges_into(source_proj, target)
     }
 
-    /// Redirects `source_proj`'s future edges to a lifetime projection of
-    /// `target`: prefers the projection with the same region, falling back to
-    /// the first one that `source_proj` outlives.
+    /// The lifetime projection of `target` that gets what a projection of
+    /// `source_region` assigned to `target` holds: the one with the same region,
+    /// or else the first one that `source_region` outlives.
+    fn target_of_contents(
+        &self,
+        source_region: GeneralizedLifetime<'tcx>,
+        target: Place<'tcx>,
+    ) -> Option<LifetimeProjection<'tcx, Place<'tcx>>> {
+        let ctxt = self.ctxt;
+        let mut first_outlived = None;
+        for target_proj in target.lifetime_projections(ctxt) {
+            let target_region = target_proj.region(ctxt.ctxt());
+            if self.outlives_generalized(source_region, target_region) {
+                if self.outlives_generalized(target_region, source_region) {
+                    return Some(target_proj);
+                }
+                first_outlived.get_or_insert(target_proj);
+            }
+        }
+        first_outlived
+    }
+
+    /// Redirects `source_proj`'s future edges to the lifetime projection of
+    /// `target` that gets what `source_proj` holds.
     fn redirect_future_edges_into(
         &mut self,
         source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
@@ -304,19 +329,7 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
             return Ok(());
         };
         let source_region = source_proj.region(ctxt.ctxt());
-        let mut first_outlived = None;
-        let mut same_region = None;
-        for target_proj in target.lifetime_projections(self.ctxt) {
-            let target_region = target_proj.region(ctxt.ctxt());
-            if self.outlives_generalized(source_region, target_region) {
-                first_outlived.get_or_insert(target_proj);
-                if same_region.is_none() && self.outlives_generalized(target_region, source_region)
-                {
-                    same_region = Some(target_proj);
-                }
-            }
-        }
-        if let Some(target_proj) = same_region.or(first_outlived) {
+        if let Some(target_proj) = self.target_of_contents(source_region, target) {
             self.place_obtainer().redirect_source_of_future_edges(
                 source_proj.with_base(base),
                 target_proj.into(),

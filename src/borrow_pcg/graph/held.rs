@@ -515,7 +515,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 BorrowFlowEdgeKind::Assignment(data) => {
                     if matches!(data.operand_type(), OperandType::Copy) {
                         self.insert_held(flow.short(), vc.clone(), ctxt);
-                    } else {
+                    } else if data.passes_contents() {
                         self.move_held(flow.long(), flow.short(), vc.clone(), ctxt);
                     }
                 }
@@ -601,6 +601,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
             BorrowPcgEdgeKind::BorrowFlow(flow) => {
                 if let BorrowFlowEdgeKind::Assignment(data) = flow.kind()
                     && !matches!(data.operand_type(), OperandType::Copy)
+                    && data.passes_contents()
                     && self.remove_held(flow.short()).is_some()
                     && let Some(src) = to_local_lp(flow.long())
                 {

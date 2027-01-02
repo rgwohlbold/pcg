@@ -515,9 +515,18 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             _ => return Ok(()),
         };
         for source_proj in source_projections {
-            self.connect_outliving_projections(source_proj, target_place, moved_along, |_| {
-                BorrowFlowEdgeKind::Assignment(AssignmentData::new(operand_type, cast_data))
-            })?;
+            self.connect_outliving_projections(
+                source_proj,
+                target_place,
+                moved_along,
+                |passes_contents| {
+                    BorrowFlowEdgeKind::Assignment(AssignmentData::new(
+                        operand_type,
+                        cast_data,
+                        passes_contents,
+                    ))
+                },
+            )?;
         }
         Ok(())
     }

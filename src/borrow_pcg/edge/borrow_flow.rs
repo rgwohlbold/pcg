@@ -317,11 +317,29 @@ impl OperandType {
 pub struct AssignmentData<'tcx, Ty = ty::Ty<'tcx>> {
     operand_type: OperandType,
     cast: Option<CastData<'tcx, Ty>>,
+    /// Whether the assignment passes what the source holds on along this edge.
+    /// A source can have edges to several lifetime projections of the assigned
+    /// place, e.g. for `y = x` with `x: &'a mut T<'b>`, `x↓'b` has one to
+    /// `y↓'a` too, since `'b` outlives `'a`. What it holds goes to only one of
+    /// them, here `y↓'b`.
+    passes_contents: bool,
 }
 
 impl<'tcx, Ty> AssignmentData<'tcx, Ty> {
-    pub(crate) fn new(operand_type: OperandType, cast: Option<CastData<'tcx, Ty>>) -> Self {
-        Self { operand_type, cast }
+    pub(crate) fn new(
+        operand_type: OperandType,
+        cast: Option<CastData<'tcx, Ty>>,
+        passes_contents: bool,
+    ) -> Self {
+        Self {
+            operand_type,
+            cast,
+            passes_contents,
+        }
+    }
+
+    pub(crate) fn passes_contents(&self) -> bool {
+        self.passes_contents
     }
 
     pub fn operand_type(&self) -> OperandType {
@@ -391,6 +409,7 @@ impl<'tcx, Ctxt> DebugRepr<Ctxt> for BorrowFlowEdgeKind<'tcx> {
                     assignment_data
                         .cast
                         .map(|cast| CastData::new(cast.kind, format!("{:?}", cast.ty))),
+                    assignment_data.passes_contents,
                 ))
             }
         }
