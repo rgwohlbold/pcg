@@ -137,10 +137,13 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         )?;
                         borrow_pcg_edge = redirected;
                     }
+                    let folds_returned_parts =
+                        self.folds_parts_returned_by_wand(&borrow_pcg_edge, &mut returned_by_wand);
                     let returning = self.returning_edge(&borrow_pcg_edge, &mut returned_by_wand);
                     self.redirect_borrows_held_by_aggregate_target(&borrow_pcg_edge)?;
                     self.remove_edge_and_perform_associated_state_updates(
                         &borrow_pcg_edge,
+                        folds_returned_parts,
                         &reason,
                     )?;
                     // Added only to state the move, and forgotten again so that
@@ -182,6 +185,34 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 "Packing old and dead borrow leaves took more than {debug_iteration_limit} iterations"
             );
         }
+    }
+
+    /// Whether `edge` is an expansion to fold on removal because its parts hold
+    /// what a wand returned. Its base then holds it, on its way to the lender.
+    fn folds_parts_returned_by_wand(
+        &self,
+        edge: &BorrowPcgEdge<'tcx>,
+        returned_by_wand: &mut HashSet<LocalLifetimeProjection<'tcx>>,
+    ) -> bool {
+        let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+            expansion,
+        )) = edge.kind()
+        else {
+            return false;
+        };
+        let folds = expansion
+            .expansion
+            .iter()
+            .any(|part| returned_by_wand.contains(part))
+            && self
+                .pcg
+                .borrow
+                .graph
+                .should_fold_on_remove(edge.kind(), true, self.ctxt.bc_ctxt());
+        if folds {
+            returned_by_wand.insert(expansion.base);
+        }
+        folds
     }
 
     /// The edge to add after removing `edge` so that the contents of its
@@ -237,7 +268,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 }
                 return None;
             }
-            // A reborrow or expansion holding what a wand returned: the
+            // A reborrow holding what a wand returned: the
             // contents continue towards the lender.
             BorrowPcgEdgeKind::BorrowFlow(flow) if returned_by_wand.contains(&flow.short()) => {
                 let returning = UnblockGraph::lender_again(edge)?;
@@ -247,16 +278,6 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                         .filter_map(|n| local(n.into())),
                 );
                 return Some(returning);
-            }
-            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
-                expansion,
-            )) if expansion
-                .expansion
-                .iter()
-                .any(|part| returned_by_wand.contains(part)) =>
-            {
-                returned_by_wand.insert(expansion.base);
-                return UnblockGraph::reassembly(edge);
             }
             _ => return None,
         };
@@ -635,6 +656,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         while let Some(edge) = self.packable_expansion_at_or_below(place) {
             self.remove_edge_and_perform_associated_state_updates(
                 &edge,
+                false,
                 &format!(
                     "Pack expansions to obtain {}",
                     place.display_string(self.ctxt)

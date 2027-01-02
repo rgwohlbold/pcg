@@ -169,9 +169,11 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
 impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     /// Whether removing `edge` should fold its lifetime-projection expansion
     /// parts back into its base: all parts must still be held, the base must
-    /// not already be held (or `Future`), and an earlier-version base
-    /// (`exp.base.label().is_some()`) is only folded when an upstream call,
-    /// loop, or `InitialBorrows` demands it.
+    /// not be `Future`, and an earlier-version base
+    /// (`exp.base.label().is_some()`) is only folded when it is demanded: by
+    /// an upstream call, loop, or `InitialBorrows`, or because the parts are
+    /// `returned_by_wand`, i.e. a removed call's wand gave them back and the
+    /// cleanup passes them on from the base to the lender.
     ///
     /// Gating earlier-version bases on `is_demanded_by_abstraction` is
     /// necessary because PCG removes dead earlier-version expansions eagerly
@@ -179,10 +181,14 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     /// `FromBorrow`, `RemoveEdge(Borrow)` / `GiveBack`, or `Fold aggregate`)
     /// have consumed those parts; folding an undemanded earlier-version
     /// expansion would steal the part's permission from its real consumer or
-    /// trap it in a dead snapshot that nothing unfolds.
+    /// trap it in a dead snapshot that nothing unfolds. This depends on the
+    /// order of the removals in a phase rather than only on what is held, so it
+    /// should go once the consumers of a part run before its expansion is
+    /// removed.
     pub(crate) fn should_fold_on_remove<'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx> + DebugCtxt>(
         &self,
         edge: &BorrowPcgEdgeKind<'tcx>,
+        returned_by_wand: bool,
         ctxt: Ctxt,
     ) -> bool
     where
@@ -193,13 +199,15 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         else {
             return false;
         };
-        if exp.base.is_future() || self.is_held(exp.base) {
+        if exp.base.is_future() {
             return false;
         }
         if !exp.expansion().iter().all(|part| self.is_held(*part)) {
             return false;
         }
-        exp.base.label().is_none() || self.is_demanded_by_abstraction(exp.base, ctxt)
+        exp.base.label().is_none()
+            || returned_by_wand
+            || self.is_demanded_by_abstraction(exp.base, ctxt)
     }
 
     /// Whether `node` holds contents demanded by an upstream call (`Coupled`),
