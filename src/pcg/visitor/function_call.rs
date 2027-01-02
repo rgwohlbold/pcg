@@ -218,6 +218,17 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
         let shape = call.shape(self.ctxt);
         self.create_edges_for_shape(&shape, &call)?;
 
+        // The call returns the permissions of its whole result. Adding an edge
+        // makes its output held, so this leaves the lifetime projections of the
+        // result that no argument flows into, e.g. for `Vec::new()`.
+        for output in shape.result_projections_without_inputs() {
+            self.pcg.borrow.graph.insert_held(
+                LifetimeProjection::from_index(destination.into(), output.region_idx),
+                self.pcg.borrow.validity_conditions.clone(),
+                ctxt,
+            );
+        }
+
         Ok(())
     }
 }
