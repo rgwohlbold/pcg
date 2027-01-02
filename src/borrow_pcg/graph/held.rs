@@ -164,6 +164,21 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
     pub(crate) fn remove_held(&mut self, lp: LocalLifetimeProjection<'tcx>) -> Option<VC> {
         self.held.remove(&lp)
     }
+
+    pub(crate) fn move_held<Ctxt: Copy>(
+        &mut self,
+        from: LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>,
+        to: LocalLifetimeProjection<'tcx>,
+        vc: VC,
+        ctxt: Ctxt,
+    ) where
+        VC: ValidityConditionOps<Ctxt>,
+    {
+        if let Some(from) = to_local_lp(from) {
+            self.remove_held(from);
+        }
+        self.insert_held(to, vc, ctxt);
+    }
 }
 
 impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
@@ -465,12 +480,11 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                     self.insert_held(flow.short(), vc.clone(), ctxt);
                 }
                 BorrowFlowEdgeKind::Assignment(data) => {
-                    if !matches!(data.operand_type(), OperandType::Copy)
-                        && let Some(src) = to_local_lp(flow.long())
-                    {
-                        self.remove_held(src);
+                    if matches!(data.operand_type(), OperandType::Copy) {
+                        self.insert_held(flow.short(), vc.clone(), ctxt);
+                    } else {
+                        self.move_held(flow.long(), flow.short(), vc.clone(), ctxt);
                     }
-                    self.insert_held(flow.short(), vc.clone(), ctxt);
                 }
                 _ => {}
             },

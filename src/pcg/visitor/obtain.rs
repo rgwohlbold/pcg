@@ -873,12 +873,6 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                             "unfold lifetime projection after adding expansion",
                         ))
                     }
-                    BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
-                        Some(BorrowPcgAction::fold_lifetime_projection(
-                            edge.clone(),
-                            "fold lifetime projection after adding aggregate",
-                        ))
-                    }
                     _ => None,
                 },
                 _ => None,

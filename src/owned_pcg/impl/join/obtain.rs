@@ -100,17 +100,6 @@ impl<'tcx> ActionApplier<'tcx> for JoinObtainer<'_, '_, '_, '_, 'tcx> {
                                 self.ctxt,
                             );
                         }
-                        BorrowPcgEdgeKind::Aggregate(agg) if !agg.target().is_future() => {
-                            let mut fold = BorrowPcgAction::fold_lifetime_projection(
-                                edge.clone(),
-                                "join: fold lifetime projection",
-                            );
-                            self.data.borrows.apply_action(
-                                &mut fold,
-                                self.data.capabilities,
-                                self.ctxt,
-                            );
-                        }
                         _ => {}
                     }
                 }

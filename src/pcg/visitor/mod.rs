@@ -42,6 +42,8 @@ use crate::{
     error::{PcgError, PcgUnsupportedError},
 };
 
+use assign::MovedBorrow;
+
 mod assign;
 mod function_call;
 mod obtain;
@@ -245,26 +247,39 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     /// first. For `w = Wrap { inner: s }` with `s: &'a mut &'b T`, the future
     /// edges of `s|'b` go to `w|'b`, not to `w|'a`: `w|'a` holds the outer
     /// borrow, and its end must not wait for them.
+    ///
+    /// A projection whose borrows move along (see `borrows_moved_along`) gets no
+    /// edge: what it holds passes to `target` for good.
     fn connect_outliving_projections(
         &mut self,
         source_proj: LifetimeProjection<'tcx, PlaceOrConst<'tcx, MaybeLabelledPlace<'tcx>>>,
         target: Place<'tcx>,
+        moved_along: &[MovedBorrow<'tcx>],
         kind: impl Fn(GeneralizedLifetime<'tcx>) -> BorrowFlowEdgeKind<'tcx>,
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         let source_region = source_proj.region(ctxt.ctxt());
+        let source = source_proj.to_pcg_lifetime_projection();
+        let borrows_move_along = moved_along.iter().any(|moved| moved.is_passed_on(source));
         for target_proj in target.lifetime_projections(self.ctxt) {
             let target_region = target_proj.region(ctxt.ctxt());
-            if self.outlives_generalized(source_region, target_region) {
+            if !self.outlives_generalized(source_region, target_region) {
+                continue;
+            }
+            if borrows_move_along {
+                let conditions = self.pcg.borrow.validity_conditions.clone();
+                self.pcg.borrow.graph.move_held(
+                    source,
+                    target_proj.into(),
+                    conditions,
+                    ctxt.bc_ctxt(),
+                );
+            } else {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            BorrowFlowEdge::new(
-                                source_proj.to_pcg_lifetime_projection(),
-                                target_proj.into(),
-                                kind(target_region),
-                            )
-                            .into(),
+                            BorrowFlowEdge::new(source, target_proj.into(), kind(target_region))
+                                .into(),
                             self.pcg.borrow.validity_conditions.clone(),
                         ),
                         "connect_outliving_projections",
@@ -314,7 +329,10 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
     /// Connects aggregate operand projections `sources` (each paired with its
     /// operand index) to `target`: adds one [`AggregateEdge`] per lifetime
     /// projection of `target` from the operand projections that correspond to
-    /// it structurally, and redirects each source's future edges into `target`.
+    /// it structurally, folds the projection from them, and redirects each
+    /// source's future edges into `target`. Operand projections whose borrows
+    /// move along (see `borrows_moved_along`) are folded too, but the edge
+    /// leaves them out. If it has no other sources, there is no edge.
     fn connect_aggregate(
         &mut self,
         kind: &mir::AggregateKind<'tcx>,
@@ -324,6 +342,7 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         )],
         variant: Option<VariantIdx>,
         target: Place<'tcx>,
+        moved_along: &[MovedBorrow<'tcx>],
     ) -> Result<(), PcgError> {
         let ctxt = self.ctxt;
         for target_proj in target.lifetime_projections(self.ctxt) {
@@ -379,29 +398,34 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
                     )
                 })
                 .collect::<Vec<_>>();
-            if matching.is_empty() {
-                self.record_and_apply_action(
-                    BorrowPcgAction::fold_lifetime_projection(
-                        BorrowPcgEdge::new(
-                            AggregateEdge::new(Vec::new(), variant, target_proj.into()).into(),
-                            self.pcg.borrow.validity_conditions.clone(),
-                        ),
-                        "connect_aggregate: fold empty lifetime projection",
-                    )
-                    .into(),
-                )?;
-            } else {
+            let conditions = self.pcg.borrow.validity_conditions.clone();
+            let kept = matching
+                .iter()
+                .copied()
+                .filter(|(source, _)| !moved_along.iter().any(|moved| moved.is_passed_on(*source)))
+                .collect::<Vec<_>>();
+            if !kept.is_empty() {
                 self.record_and_apply_action(
                     BorrowPcgAction::add_edge(
                         BorrowPcgEdge::new(
-                            AggregateEdge::new(matching, variant, target_proj.into()).into(),
-                            self.pcg.borrow.validity_conditions.clone(),
+                            AggregateEdge::new(kept, variant, target_proj.into()).into(),
+                            conditions.clone(),
                         ),
                         "connect_aggregate",
                     )
                     .into(),
                 )?;
             }
+            self.record_and_apply_action(
+                BorrowPcgAction::fold_lifetime_projection(
+                    BorrowPcgEdge::new(
+                        AggregateEdge::new(matching, variant, target_proj.into()).into(),
+                        conditions,
+                    ),
+                    "connect_aggregate",
+                )
+                .into(),
+            )?;
         }
         for (source_proj, _) in sources {
             self.redirect_future_edges_into(*source_proj, target)?;

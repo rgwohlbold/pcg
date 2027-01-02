@@ -3,7 +3,7 @@ use crate::{
     action::BorrowPcgAction,
     borrow_pcg::{
         GeneralizedLifetime,
-        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike, LocalNode},
+        borrow_pcg_edge::{BorrowPcgEdge, LocalNode},
         borrow_pcg_expansion::BorrowPcgExpansion,
         edge::{
             aggregate::AggregateEdge,
@@ -41,6 +41,24 @@ use crate::utils::{
 };
 
 use super::{PcgError, PcgUnsupportedError};
+
+/// A mutable borrow that moves along with the value holding it, with its edge
+/// before and after the move.
+pub(super) struct MovedBorrow<'tcx> {
+    old: BorrowPcgEdge<'tcx>,
+    new: BorrowPcgEdge<'tcx>,
+    /// The lifetime projections of the value's old place that hold the borrow.
+    passed_on: [Option<LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>>; 2],
+}
+
+impl<'tcx> MovedBorrow<'tcx> {
+    pub(super) fn is_passed_on(
+        &self,
+        source: LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>,
+    ) -> bool {
+        self.passed_on.contains(&Some(source))
+    }
+}
 
 impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> {
     /// The label that should be used when referencing (after `PostOperands`), the
@@ -127,15 +145,21 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                     }
                     _ => None,
                 };
-                self.connect_aggregate(kind, &sources, variant, target)?;
+                let mut moved_along = Vec::new();
                 for (operand_index, field) in fields.iter().enumerate() {
                     if let Operand::Move(moved) = field
                         && let Some(into) =
                             self.aggregate_operand_place(kind, target, operand_index)
                     {
-                        self.redirect_borrows_of_moved((*moved).into(), into, Some(target))?;
+                        moved_along.extend(self.borrows_moved_along(
+                            (*moved).into(),
+                            into,
+                            Some(target),
+                        ));
                     }
                 }
+                self.connect_aggregate(kind, &sources, variant, target, &moved_along)?;
+                self.move_borrows_along(moved_along)?;
             }
             Rvalue::Use(operand, ..) => {
                 let p = operand.place();
@@ -174,10 +198,12 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                         }
                     }
                 }
-                self.assignment_projections(operand, target, None)?;
-                if let Operand::Move(moved) = operand {
-                    self.redirect_borrows_of_moved((*moved).into(), target, None)?;
-                }
+                let moved_along = match operand {
+                    Operand::Move(moved) => self.borrows_moved_along((*moved).into(), target, None),
+                    _ => Vec::new(),
+                };
+                self.assignment_projections(operand, target, None, &moved_along)?;
+                self.move_borrows_along(moved_along)?;
             }
             Rvalue::Cast(kind, operand, ty) => {
                 if let CastKind::PtrToPtr = kind {
@@ -210,7 +236,12 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                         )?;
                     }
                 } else {
-                    self.assignment_projections(operand, target, Some(CastData::new(*kind, *ty)))?;
+                    self.assignment_projections(
+                        operand,
+                        target,
+                        Some(CastData::new(*kind, *ty)),
+                        &[],
+                    )?;
                 }
             }
             Rvalue::Ref(borrow_region, kind, blocked_place) => {
@@ -314,8 +345,8 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
         .ok()
     }
 
-    /// Moves the mutable borrows that the value of `moved` holds along with
-    /// the value, which a move put into `into`: the borrows assigned to `moved`
+    /// The mutable borrows that the value of `moved` holds, which move along with
+    /// the value that a move puts into `into`: the borrows assigned to `moved`
     /// if it is a reference, those held by `moved`, and those whose reference
     /// is in `moved`, a part of their holder. Their assigned reference is
     /// rebased from `moved` onto `into`; their holder becomes `holder` (the
@@ -323,19 +354,15 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
     /// is a part of it. What the borrows gave out moved on with the value, so it
     /// is the place that now holds it that gives it back when they expire.
     ///
-    /// The edges that passed the value's lifetime projection on are removed:
-    /// the assignment edges from it into the new place's projections, or the
-    /// operand's source of the aggregate edges into them. A projection that
-    /// outlives several of the new place's (e.g. of regions the borrow checker
-    /// equates) has an edge into each of them. The removal and addition of
-    /// each borrow are recorded in the same phase, which tells them apart
-    /// from the borrow's expiry.
-    fn redirect_borrows_of_moved(
-        &mut self,
+    /// Such a borrow is given back directly by the new place, so the lifetime
+    /// projections in its `passed_on` get no edge into the new place, which would
+    /// give the borrow back a second time.
+    fn borrows_moved_along(
+        &self,
         moved: Place<'tcx>,
         into: Place<'tcx>,
         holder: Option<Place<'tcx>>,
-    ) -> Result<(), PcgError> {
+    ) -> Vec<MovedBorrow<'tcx>> {
         let ctxt = self.ctxt;
         let labelled = MaybeLabelledPlace::new(moved, Some(self.pre_operand_move_label()));
         let borrows = self
@@ -359,11 +386,12 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let mut moved_along = Vec::new();
         for (borrow, conditions) in borrows {
             let mut assigned = into;
             for elem in &borrow.assigned_ref().place().projection[moved.projection.len()..] {
                 let Ok(deeper) = assigned.project_deeper(*elem, ctxt) else {
-                    return Ok(());
+                    return moved_along;
                 };
                 assigned = deeper;
             }
@@ -372,7 +400,6 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             let old_projection = borrow
                 .assigned_lifetime_projection(ctxt)
                 .to_pcg_lifetime_projection();
-            let new_projection = redirected.assigned_lifetime_projection(ctxt);
             // The moved place's projection of the reference's region; its others keep flowing.
             let ty::TyKind::Ref(region, _, _) = borrow.assigned_ref().place().rust_ty(ctxt).kind()
             else {
@@ -398,56 +425,19 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             {
                 continue;
             }
-            let passed_on = |source: &LifetimeProjection<'tcx, PcgLifetimeProjectionBase<'tcx>>| {
-                *source == old_projection || Some(*source) == moved_projection
-            };
-            let mut replaced = Vec::new();
-            for edge in self.pcg.borrows_graph().edges() {
-                match edge.kind {
-                    BorrowPcgEdgeKind::BorrowFlow(flow)
-                        if matches!(flow.kind(), BorrowFlowEdgeKind::Assignment(_))
-                            && passed_on(&flow.long())
-                            && flow.short().base() == new_projection.base() =>
-                    {
-                        replaced.push((edge.to_owned_edge(), None));
-                    }
-                    BorrowPcgEdgeKind::Aggregate(aggregate)
-                        if aggregate.target().base() == new_projection.base()
-                            && aggregate.sources().iter().any(passed_on) =>
-                    {
-                        let rest = aggregate
-                            .sources_with_operand_indices()
-                            .filter(|(source, _)| !passed_on(source))
-                            .collect::<Vec<_>>();
-                        let rest = (!rest.is_empty()).then(|| {
-                            BorrowPcgEdge::new(
-                                AggregateEdge::new(rest, aggregate.variant(), aggregate.target())
-                                    .into(),
-                                edge.conditions.clone(),
-                            )
-                        });
-                        replaced.push((edge.to_owned_edge(), rest));
-                    }
-                    _ => {}
-                }
-            }
-            // The moved borrows pass on what these edges passed on.
-            for (edge, rest) in replaced {
-                let action = match rest {
-                    Some(rest) => {
-                        BorrowPcgAction::replace_edge(edge, rest, "redirect borrows of moved value")
-                    }
-                    None => BorrowPcgAction::remove_edge(edge, "redirect borrows of moved value"),
-                };
-                self.record_and_apply_action(action.into())?;
-            }
+            moved_along.push(MovedBorrow {
+                old: BorrowPcgEdge::new(borrow.into(), conditions.clone()),
+                new: BorrowPcgEdge::new(redirected.into(), conditions),
+                passed_on: [Some(old_projection), moved_projection],
+            });
+        }
+        moved_along
+    }
+
+    fn move_borrows_along(&mut self, borrows: Vec<MovedBorrow<'tcx>>) -> Result<(), PcgError> {
+        for MovedBorrow { old, new, .. } in borrows {
             self.record_and_apply_action(
-                BorrowPcgAction::replace_edge(
-                    BorrowPcgEdge::new(borrow.into(), conditions.clone()),
-                    BorrowPcgEdge::new(redirected.into(), conditions),
-                    "redirect borrows of moved value",
-                )
-                .into(),
+                BorrowPcgAction::replace_edge(old, new, "redirect borrows of moved value").into(),
             )?;
         }
         Ok(())
@@ -498,6 +488,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
         operand: &Operand<'tcx>,
         target_place: Place<'tcx>,
         cast_data: Option<CastData<'tcx>>,
+        moved_along: &[MovedBorrow<'tcx>],
     ) -> Result<(), PcgError> {
         let (source_projections, operand_type) = match operand {
             Operand::Move(place) | Operand::Copy(place) => {
@@ -524,7 +515,7 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
             _ => return Ok(()),
         };
         for source_proj in source_projections {
-            self.connect_outliving_projections(source_proj, target_place, |_| {
+            self.connect_outliving_projections(source_proj, target_place, moved_along, |_| {
                 BorrowFlowEdgeKind::Assignment(AssignmentData::new(operand_type, cast_data))
             })?;
         }
