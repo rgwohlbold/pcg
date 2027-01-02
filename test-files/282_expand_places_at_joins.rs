@@ -30,6 +30,31 @@ fn expand_unexpanded_field<'a>(c: &mut Container<'a>, b: bool) -> i32 {
     *r
 }
 
+struct Flagged<'a> {
+    data: &'a mut i32,
+    flag: &'a mut bool,
+}
+
+fn has_flag(f: &Flagged<'_>) -> bool {
+    *f.flag
+}
+
+// The loop uses all of `f`, so its head collapses `f`, and only an older version
+// of `f.data` is still expanded to `*f.data`, from which `r` borrows.
+fn expand_after_loop<'a>(f: Flagged<'a>, b: bool) -> i32 {
+    // PCG: bb5 -> bb7: Add Edge {f.data} -> {*f.data} under conditions bb0 -> bb1, bb3 -> bb5
+    // PCG: bb7[0] pre_operands: *f.data: R
+    let r = &*f.data;
+    *f.flag = true;
+    if b {
+        while has_flag(&f) {
+            *f.flag = false;
+        }
+    }
+    let y = *f.data;
+    *r + y
+}
+
 enum Value {
     Left(i32),
     Right(i32),
