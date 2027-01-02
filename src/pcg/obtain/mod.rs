@@ -494,9 +494,9 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
     }
 
     /// Removes the expansion of the unlabelled lifetime projection `rp` by the
-    /// parts of a collapsed place with `guide` if nothing but the expansion
-    /// and held mutable borrows, which the removal moves to `rp`, is attached to
-    /// the parts: then `rp` was not changed through the expansion and still
+    /// parts of a collapsed place with `guide` if nothing but the expansion,
+    /// held mutable borrows, and flows out of held parts, which the removal
+    /// moves to `rp`, is attached to the parts: then `rp` was not changed through the expansion and still
     /// holds what the parts do, so the expansion records nothing.
     fn remove_unchanged_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
         &mut self,
@@ -516,48 +516,67 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 };
                 expansion.base == rp
                     && expansion.guide == guide
-                    && expansion.expansion.iter().all(|part| {
-                        graph
-                            .edges_blocking(
-                                PcgNode::LifetimeProjection(part.rebase()),
-                                ctxt.bc_ctxt(),
-                            )
-                            .next()
-                            .is_none()
-                            && graph
-                                .edges_blocked_by(
-                                    PcgNode::LifetimeProjection(*part),
+                    && (graph
+                        .flows_to_move_on_collapse(expansion, ctxt.bc_ctxt())
+                        .is_some()
+                        || expansion.expansion.iter().all(|part| {
+                            graph
+                                .edges_blocking(
+                                    PcgNode::LifetimeProjection(part.rebase()),
                                     ctxt.bc_ctxt(),
                                 )
-                                .all(|other| {
-                                    other.kind == edge.kind
-                                        || matches!(other.kind, BorrowPcgEdgeKind::Borrow(borrow)
+                                .next()
+                                .is_none()
+                        }))
+                    && expansion.expansion.iter().all(|part| {
+                        graph
+                            .edges_blocked_by(PcgNode::LifetimeProjection(*part), ctxt.bc_ctxt())
+                            .all(|other| {
+                                other.kind == edge.kind
+                                    || matches!(other.kind, BorrowPcgEdgeKind::Borrow(borrow)
                                             if borrow.is_mut() && borrow.holder().is_some())
-                                })
+                            })
                     })
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
             .collect::<Vec<_>>();
         for edge in edges {
-            if self
-                .borrows_state()
-                .graph
-                .should_fold_on_remove(edge.kind(), false, ctxt.bc_ctxt())
-            {
-                self.apply_action(
-                    BorrowPcgAction::fold_lifetime_projection(
-                        edge.clone(),
-                        "collapse: fold lifetime projection",
-                    )
-                    .into(),
-                )?;
-            }
-            self.apply_action(
-                BorrowPcgAction::remove_edge(edge, "collapse: the expansion records nothing")
-                    .into(),
-            )?;
+            self.collapse_lifetime_projection_expansion(edge, ctxt)?;
         }
         Ok(())
+    }
+
+    /// Removes `edge`, the expansion of a lifetime projection, and folds the
+    /// projection. What still flows out of its parts flows out of the
+    /// projection afterwards.
+    fn collapse_lifetime_projection_expansion<Ctxt: HasBorrowCheckerCtxt<'a, 'tcx>>(
+        &mut self,
+        edge: BorrowPcgEdge<'tcx>,
+        ctxt: Ctxt,
+    ) -> Result<(), PcgError> {
+        let graph = &self.borrows_state().graph;
+        let moves = match edge.kind() {
+            BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) => graph.flows_to_move_on_collapse(expansion, ctxt.bc_ctxt()),
+            _ => None,
+        };
+        let folds = graph.should_fold_on_remove(edge.kind(), false, ctxt.bc_ctxt());
+        for action in moves.unwrap_or_default() {
+            self.apply_action(action.into())?;
+        }
+        if folds {
+            self.apply_action(
+                BorrowPcgAction::fold_lifetime_projection(
+                    edge.clone(),
+                    "collapse: fold lifetime projection",
+                )
+                .into(),
+            )?;
+        }
+        self.apply_action(
+            BorrowPcgAction::remove_edge(edge, "collapse: remove the expansion").into(),
+        )
     }
 
     /// Removes the expansion of `rp` by a part of its place with `guide` whose

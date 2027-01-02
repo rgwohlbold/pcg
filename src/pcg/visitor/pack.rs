@@ -15,7 +15,10 @@ use crate::{
             kind::BorrowPcgEdgeKind,
         },
         edge_data::EdgeData,
-        graph::{Conditioned, frozen::FrozenGraphRef, loop_abstraction::MaybeRemoteCurrentPlace},
+        graph::{
+            Conditioned, frozen::FrozenGraphRef, held::is_behind_shared_ref,
+            loop_abstraction::MaybeRemoteCurrentPlace,
+        },
         region_projection::{
             LifetimeProjectionLabel, LocalLifetimeProjection, PcgRegion, PlaceOrConst,
         },
@@ -107,6 +110,10 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 round.reverse();
             }
             let Some(action) = self.next_removal(&mut round) else {
+                if let Some(edge) = self.held_expansion_of_collapsed_place() {
+                    self.collapse_lifetime_projection_expansion(edge, self.ctxt)?;
+                    continue;
+                }
                 self.merge_settled_snapshots()?;
                 break self.finish_weakening_places_with_dead_lifetime_projections(&removed_edges);
             };
@@ -269,8 +276,12 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 return None;
             }
             // A reborrow holding what a wand returned: the
-            // contents continue towards the lender.
-            BorrowPcgEdgeKind::BorrowFlow(flow) if returned_by_wand.contains(&flow.short()) => {
+            // contents continue towards the lender. A shared reborrow took
+            // nothing from its lender, so it gives nothing back.
+            BorrowPcgEdgeKind::BorrowFlow(flow)
+                if returned_by_wand.contains(&flow.short())
+                    && !is_behind_shared_ref(flow.short(), self.ctxt) =>
+            {
                 let returning = UnblockGraph::lender_again(edge)?;
                 returned_by_wand.extend(
                     returning
@@ -679,6 +690,37 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                     .as_current_place()
                     .is_some_and(|base| place.is_prefix_of(base))
                     && expansion.is_packable(self.pcg.place_capabilities, self.ctxt)
+            })
+            .map(BorrowPcgEdgeLike::to_owned_edge)
+    }
+
+    /// An expansion of a lifetime projection whose place has been collapsed,
+    /// which is collapsed along with it if all of its parts are still held. If
+    /// it stayed until what was copied out of its parts expires, expanding the
+    /// place again in the meantime would expand the projection a second time.
+    fn held_expansion_of_collapsed_place(&self) -> Option<BorrowPcgEdge<'tcx>> {
+        let ctxt = self.ctxt;
+        let graph = &self.pcg.borrow.graph;
+        let fg = graph.frozen_graph();
+        let nodes = fg.nodes(ctxt);
+        graph
+            .edges()
+            .find(|edge| {
+                let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                    expansion,
+                )) = edge.kind
+                else {
+                    return false;
+                };
+                let base = expansion.base.base();
+                expansion.base.label().is_none()
+                    && (base.place().as_borrowed_place(ctxt).is_some()
+                        && !nodes.contains(&PcgNode::Place(base))
+                        || base.is_current()
+                            && expansion.expansion.iter().all(|part| part.base().is_old()))
+                    && graph
+                        .flows_to_move_on_collapse(expansion, ctxt.bc_ctxt())
+                        .is_some()
             })
             .map(BorrowPcgEdgeLike::to_owned_edge)
     }
