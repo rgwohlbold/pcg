@@ -294,6 +294,9 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         removed_edges: &mut Vec<BorrowPcgEdge<'tcx>>,
     ) -> Result<(), PcgError> {
         let reason = "give back the borrows stored in an ended value";
+        // The same borrow can be blocked by a labelled projection of the value
+        // on some paths and by the current one on others. These edges become
+        // one, for all those paths.
         let mut stored = Vec::new();
         for edge in borrows {
             let BorrowPcgEdgeKind::Borrow(borrow) = edge.kind() else {
@@ -304,14 +307,16 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 BorrowPcgEdge::new(borrow.clone().into(), edge.conditions().clone());
             if blocked_by_value != edge {
                 self.record_and_apply_action(
-                    BorrowPcgAction::replace_edge(edge, blocked_by_value.clone(), reason).into(),
+                    BorrowPcgAction::replace_edge(edge, blocked_by_value, reason).into(),
                 )?;
             }
-            stored.push((borrow, blocked_by_value.conditions().clone()));
+            if !stored.contains(&borrow) {
+                stored.push(borrow);
+            }
         }
         let conditions = self.pcg.borrow.graph.held[&value].clone();
         let mut expansions = Vec::new();
-        for (borrow, _) in &mut stored {
+        for borrow in &mut stored {
             let to_reference;
             (to_reference, *borrow) = BorrowsGraph::expansions_to_stored_reference(
                 borrow,
@@ -328,7 +333,11 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         }
         let given_back = stored
             .into_iter()
-            .map(|(borrow, conditions)| BorrowPcgEdge::new(borrow.into(), conditions))
+            .map(|borrow| {
+                let kind = borrow.into();
+                let conditions = self.pcg.borrow.graph.edges[&kind].clone();
+                BorrowPcgEdge::new(kind, conditions)
+            })
             .collect::<Vec<_>>();
         for edge in &given_back {
             self.record_and_apply_action(

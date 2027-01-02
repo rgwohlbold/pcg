@@ -48,4 +48,31 @@ fn two_references() {
     assert!(y == 6);
 }
 
+// Where `set` ends, the borrows of `written` and `n` are in the graph twice:
+// blocked by `set`'s current contents on the paths without a call, and by a
+// snapshot of them on those with one. Each is given back once, on all paths.
+fn called_on_some_paths(s: &[bool; 3], n: &mut i32) -> Result<(), ()> {
+    let mut written = false;
+    {
+        let mut set = |x: i32| {
+            *n = x;
+            written = true;
+            Ok(())
+        };
+        if s[0] {
+            set(1)?
+        }
+        if s[1] {
+            set(2)?
+        }
+        if s[2] {
+            set(3)?
+        }
+    }
+    if written {
+        return Err(());
+    }
+    Ok(())
+}
+
 fn main() {}
