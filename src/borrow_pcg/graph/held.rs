@@ -1,12 +1,13 @@
 use std::collections::hash_map;
 
 use crate::{
+    action::BorrowPcgAction,
     borrow_pcg::{
         action::LabelPlaceReason,
-        borrow_pcg_edge::BorrowPcgEdge,
-        borrow_pcg_expansion::BorrowPcgExpansion,
+        borrow_pcg_edge::{BorrowPcgEdge, BorrowPcgEdgeLike},
+        borrow_pcg_expansion::{BorrowPcgExpansion, internal::BorrowPcgExpansionData},
         edge::{
-            borrow_flow::{BorrowFlowEdgeKind, OperandType},
+            borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind, OperandType},
             kind::BorrowPcgEdgeKind,
         },
         edge_data::{EdgeData, NodeReplacement},
@@ -20,7 +21,7 @@ use crate::{
     pcg::{PcgNode, PcgNodeLike, ctxt::HasSettings},
     pcg_validity_assert,
     utils::{
-        DebugCtxt, HasCompilerCtxt, Place,
+        CompilerCtxt, DebugCtxt, HasCompilerCtxt, Place,
         data_structures::{HashMap, HashSet},
     },
 };
@@ -182,6 +183,38 @@ impl<'tcx, EdgeKind, VC> BorrowsGraph<'tcx, EdgeKind, VC> {
 }
 
 impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
+    /// The actions that move the flows out of the parts of `expansion` to its
+    /// base, so that the expansion can be collapsed while they remain, or
+    /// `None` if it can't be. A part that is still held has only been copied or
+    /// borrowed from as shared, which takes nothing that it has to get back.
+    pub(crate) fn flows_to_move_on_collapse(
+        &self,
+        expansion: &BorrowPcgExpansionData<LocalLifetimeProjection<'tcx>>,
+        ctxt: CompilerCtxt<'_, 'tcx>,
+    ) -> Option<Vec<BorrowPcgAction<'tcx>>> {
+        let mut moves = Vec::new();
+        for part in expansion.expansion() {
+            if !self.is_held(*part) {
+                return None;
+            }
+            for edge in self.edges_blocking(PcgNode::LifetimeProjection(part.rebase()), ctxt) {
+                let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind else {
+                    return None;
+                };
+                if flow.future_edge_kind().is_some() {
+                    return None;
+                }
+                let moved = BorrowFlowEdge::new(expansion.base.rebase(), flow.short(), flow.kind());
+                moves.push(BorrowPcgAction::replace_edge(
+                    edge.to_owned_edge(),
+                    BorrowPcgEdge::new(moved.into(), edge.conditions.clone()),
+                    "collapse: move a flow out of a part to the base",
+                ));
+            }
+        }
+        Some(moves)
+    }
+
     /// Whether removing `edge` should fold its lifetime-projection expansion
     /// parts back into its base: all parts must still be held, the base must
     /// not be `Future`, and an earlier-version base
@@ -582,7 +615,7 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     }
 }
 
-fn is_behind_shared_ref<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx>>(
+pub(crate) fn is_behind_shared_ref<'a, 'tcx: 'a, Ctxt: Copy + HasCompilerCtxt<'a, 'tcx>>(
     lp: LocalLifetimeProjection<'tcx>,
     ctxt: Ctxt,
 ) -> bool {
