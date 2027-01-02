@@ -216,12 +216,14 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     }
 
     /// Whether removing `edge` should fold its lifetime-projection expansion
-    /// parts back into its base: all parts must still be held, the base must
-    /// not be `Future`, and an earlier-version base
-    /// (`exp.base.label().is_some()`) is only folded when it is demanded: by
-    /// an upstream call, loop, or `InitialBorrows`, or because the parts are
-    /// `returned_by_wand`, i.e. a removed call's wand gave them back and the
-    /// cleanup passes them on from the base to the lender.
+    /// parts back into its base. The parts of a current base always are, and
+    /// the fold asserts that they are held. A `Future` base is never folded.
+    /// An earlier-version base (`exp.base.label().is_some()`) is folded if all
+    /// parts are still held, since they may have been given back another way,
+    /// and it is demanded: by an upstream call, loop, or `InitialBorrows`, or
+    /// because the parts are `returned_by_wand`, i.e. a removed call's wand
+    /// gave them back and the cleanup passes them on from the base to the
+    /// lender.
     ///
     /// Gating earlier-version bases on `is_demanded_by_abstraction` is
     /// necessary because PCG removes dead earlier-version expansions eagerly
@@ -250,12 +252,9 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
         if exp.base.is_future() {
             return false;
         }
-        if !exp.expansion().iter().all(|part| self.is_held(*part)) {
-            return false;
-        }
         exp.base.label().is_none()
-            || returned_by_wand
-            || self.is_demanded_by_abstraction(exp.base, ctxt)
+            || exp.expansion().iter().all(|part| self.is_held(*part))
+                && (returned_by_wand || self.is_demanded_by_abstraction(exp.base, ctxt))
     }
 
     /// Whether `node` holds contents demanded by an upstream call (`Coupled`),
@@ -410,8 +409,20 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     {
         match edge {
             BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp)) => {
+                let base_held = self.held.get(&exp.base).cloned();
                 for &part in exp.expansion() {
-                    let removed = self.remove_held(part).is_some();
+                    let part_held = self.remove_held(part);
+                    // After a join, the base can be held on one path and the
+                    // parts on another.
+                    if let (Some(base_held), Some(part_held)) = (&base_held, &part_held) {
+                        pcg_validity_assert!(
+                            base_held.excludes(part_held) || is_behind_shared_ref(exp.base, ctxt),
+                            [ctxt],
+                            "FoldLifetimeProjection base already held: {:?} in {exp:?}",
+                            exp.base
+                        );
+                    }
+                    let removed = part_held.is_some();
                     pcg_validity_assert!(
                         removed || is_behind_shared_ref(part, ctxt),
                         [ctxt],
@@ -425,7 +436,12 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
                 if !target.is_future() {
                     for &src in aggregate.sources() {
                         if let Some(local_src) = to_local_lp(src) {
-                            self.remove_held(local_src);
+                            let removed = self.remove_held(local_src).is_some();
+                            pcg_validity_assert!(
+                                removed || is_behind_shared_ref(local_src, ctxt),
+                                [ctxt],
+                                "FoldLifetimeProjection aggregate source not held: {local_src:?} in {aggregate:?}"
+                            );
                         }
                     }
                     self.insert_held(target, vc.clone(), ctxt);
@@ -448,13 +464,20 @@ impl<'tcx> BorrowsGraph<'tcx, BorrowPcgEdgeKind<'tcx>, ValidityConditions> {
     {
         match edge {
             BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(exp)) => {
-                if self.remove_held(exp.base).is_none()
+                let mut removed = self.remove_held(exp.base).is_some();
+                if !removed
                     && matches!(exp.base.label(), Some(LifetimeProjectionLabel::Location(_)))
                 {
                     // An expansion of a snapshot can be emitted before its base
                     // is labelled with that snapshot.
-                    self.remove_held(exp.base.with_label(None, ctxt));
+                    removed = self.remove_held(exp.base.with_label(None, ctxt)).is_some();
                 }
+                pcg_validity_assert!(
+                    removed || is_behind_shared_ref(exp.base, ctxt),
+                    [ctxt],
+                    "UnfoldLifetimeProjection base not held: {:?} in {exp:?}",
+                    exp.base
+                );
                 for &part in exp.expansion() {
                     self.insert_held(part, vc.clone(), ctxt);
                 }
