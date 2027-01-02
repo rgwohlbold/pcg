@@ -534,10 +534,14 @@ impl<'tcx> BorrowsGraph<'tcx> {
             .collect()
     }
 
+    /// Whether the current version of a reference is expanded to `place`. An
+    /// edge from an older version, which a loop may have labelled while the
+    /// place behind it was still borrowed, does not count: the current version
+    /// of the reference is not expanded then.
     pub(crate) fn contains_deref_edge_to(&self, place: Place<'tcx>) -> bool {
         self.edges().any(|edge| {
             if let BorrowPcgEdgeKind::Deref(e) = edge.kind {
-                e.deref_place == place.into()
+                e.deref_place == place.into() && e.blocked_place.as_current_place().is_some()
             } else {
                 false
             }

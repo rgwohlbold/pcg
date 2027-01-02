@@ -12,7 +12,7 @@ use crate::{
     pcg::CapabilityKind,
     rustc_interface::middle::mir,
     utils::{
-        CompilerCtxt, DebugCtxt, HasBorrowCheckerCtxt, HasCompilerCtxt, HasPlace, Place,
+        CompilerCtxt, DebugCtxt, HasBorrowCheckerCtxt, HasCompilerCtxt, HasPlace, Place, PlaceLike,
         data_structures::HashSet,
         display::{DebugLines, DisplayWithCompilerCtxt},
         validity::HasValidityCheck,
@@ -415,6 +415,21 @@ where
 }
 
 impl<'tcx, C: Copy + PartialEq> PlaceCapabilities<'tcx, C> {
+    /// Like [`Self::join`], but leaves the capabilities of borrowed places as
+    /// they are.
+    pub(crate) fn join_owned<'a>(&mut self, other: &Self, ctxt: impl HasCompilerCtxt<'a, 'tcx>)
+    where
+        C: PartialOrd,
+        'tcx: 'a,
+    {
+        let (owned, borrowed) = std::mem::take(&mut self.map)
+            .into_iter()
+            .partition(|(place, _)| place.is_owned(ctxt));
+        self.map = owned;
+        self.join(other, ctxt);
+        self.map.extend::<HashMap<_, _>>(borrowed);
+    }
+
     pub(crate) fn uniform_capability<'a>(
         &self,
         mut places: impl Iterator<Item = Place<'tcx>>,

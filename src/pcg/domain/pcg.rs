@@ -15,7 +15,7 @@ use crate::{
     borrows_imgcat_debug,
     error::PcgError,
     r#loop::PlaceUsageType,
-    owned_pcg::{RepackOp, join::data::JoinOwnedData},
+    owned_pcg::{RepackGuide, RepackOp, join::data::JoinOwnedData},
     pcg::{
         CapabilityKind,
         ctxt::{AnalysisCtxt, HasSettings},
@@ -472,6 +472,9 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             actions.extend(slf.bridge_loop_expansions(target, self_block, other_block, ctxt)?);
         } else {
             let mut applied = AppliedActions::default();
+            for expansion in target.read_expansions(ctxt) {
+                slf.add_read_expansion(expansion, self_block, Some(&mut applied), ctxt)?;
+            }
             slf.add_lifetime_projection_snapshots(
                 target.borrow.graph(),
                 self_block,
@@ -606,6 +609,85 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
             ));
         }
         result
+    }
+
+    /// The dereferences and the expansions of borrowed places whose base has
+    /// [`CapabilityKind::Read`], each as the base, a place it is expanded
+    /// towards and the guide, outermost first. Expansions into an enum's
+    /// variant are left out: another path to a join may have another variant.
+    pub(crate) fn read_expansions(
+        &self,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Vec<(Place<'tcx>, Place<'tcx>, Option<RepackGuide>)> {
+        let mut result = self
+            .borrow
+            .graph()
+            .edges()
+            .filter_map(|edge| {
+                let (base, target, guide) = match edge.kind() {
+                    BorrowPcgEdgeKind::Deref(deref) => {
+                        (deref.blocked_place(), deref.deref_place(), None)
+                    }
+                    BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::Place(expansion)) => {
+                        (
+                            expansion.base(),
+                            *expansion.expansion().first()?,
+                            expansion.guide,
+                        )
+                    }
+                    _ => return None,
+                };
+                Some((base.as_current_place()?, target.as_current_place()?, guide))
+            })
+            .filter(|(base, target, _)| {
+                self.place_capabilities.get(*base, ctxt) == Some(CapabilityKind::Read)
+                    && target.is_downcast_of(*base).is_none()
+            })
+            .collect::<Vec<_>>();
+        result.sort_by_key(|(base, target, _)| (base.projection.len(), *base, *target));
+        result
+    }
+
+    /// Whether `self` can expand `base` for reading.
+    pub(crate) fn can_read(&self, base: Place<'tcx>, ctxt: impl DataflowCtxt<'a, 'tcx>) -> bool {
+        matches!(
+            self.place_capabilities.get(base, ctxt),
+            Some(CapabilityKind::Read | CapabilityKind::Exclusive)
+        )
+    }
+
+    /// Adds to `self`, the state after `block` on a path to a join, an
+    /// expansion that another path has made for reading (see
+    /// `read_expansions`), unless `self` has it, and records the actions in
+    /// `applied`. The place is then expanded on every path to the join, rather
+    /// than on some paths only, where the other paths could not read its parts
+    /// after the join.
+    pub(crate) fn add_read_expansion(
+        &mut self,
+        (base, target, guide): (Place<'tcx>, Place<'tcx>, Option<RepackGuide>),
+        block: mir::BasicBlock,
+        applied: Option<&mut AppliedActions<'tcx>>,
+        ctxt: impl DataflowCtxt<'a, 'tcx>,
+    ) -> Result<(), PcgError> {
+        let obtain_type = ObtainType::Capability(CapabilityKind::Read);
+        let expansion = base.expand_one_level(target, ctxt)?;
+        let mut obtainer = PlaceObtainer::new(
+            PcgMutRef::from(&mut *self),
+            applied,
+            ctxt,
+            ctxt.bc_ctxt().body().terminator_loc(block),
+            SnapshotLocation::After(block),
+        );
+        if obtainer.expand_place_one_level(base, &expansion, guide, obtain_type, ctxt)? {
+            obtainer.expand_lifetime_projections_one_level(
+                base,
+                &expansion,
+                None,
+                obtain_type,
+                ctxt,
+            )?;
+        }
+        Ok(())
     }
 
     /// The expansions in `graph` of lifetime projections of owned places
@@ -829,8 +911,10 @@ impl<'a, 'tcx: 'a> Pcg<'a, 'tcx> {
                 repacks.push(RepackOp::weaken(place, cap, other_cap));
             }
         }
+        // The capabilities of borrowed places are joined with the borrow graphs
+        // (see `merge_borrows`).
         self.place_capabilities
-            .join(&other.place_capabilities, ctxt);
+            .join_owned(&other.place_capabilities, ctxt);
         self.owned.join_capabilities(&other.owned);
         Ok(repacks)
     }

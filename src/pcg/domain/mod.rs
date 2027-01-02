@@ -398,6 +398,29 @@ impl<'a, 'tcx> PendingDataflowState<'a, 'tcx, AnalysisCtxt<'a, 'tcx>> {
             // heads replay the expansions of their own state instead (see
             // `bridge_loop_expansions`).
             if !ctxt.body_analysis.is_loop_head(ctxt.block) {
+                // A place that one predecessor has expanded for reading and
+                // that every predecessor can read is expanded on all of them,
+                // outermost first: each expansion makes the parts readable.
+                let mut expansions = std::iter::once(&first)
+                    .chain(rest.iter())
+                    .flat_map(|incoming| {
+                        let state = &incoming.data.pcg.states.0.post_main;
+                        state.read_expansions(ctxt)
+                    })
+                    .collect::<Vec<_>>();
+                expansions.sort_by_key(|(base, target, _)| (base.projection.len(), *base, *target));
+                for expansion in expansions {
+                    if std::iter::once(&first).chain(rest.iter()).all(|incoming| {
+                        let state = &incoming.data.pcg.states.0.post_main;
+                        state.can_read(expansion.0, ctxt)
+                    }) {
+                        for incoming in std::iter::once(&mut first).chain(rest.iter_mut()) {
+                            let block = incoming.ctxt.block;
+                            Rc::make_mut(&mut incoming.data.pcg.states.0.post_main)
+                                .add_read_expansion(expansion, block, None, ctxt)?;
+                        }
+                    }
+                }
                 let graphs = std::iter::once(&first)
                     .chain(rest.iter())
                     .map(|incoming| incoming.data.pcg.states.0.post_main.borrow.graph().clone())
