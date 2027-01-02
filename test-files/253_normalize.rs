@@ -38,4 +38,15 @@ fn call_shorten<'a, 'b: 'a>(x: &'b u32) -> &'a u32 {
     shorten(x)
 }
 
+fn out<T: Id>(x: T) -> T::Out {
+    unimplemented!()
+}
+
+// `T::Out` is normalized with the impl for `&'a u32`. The impl's `'a` is `x`'s
+// lifetime, so `x` flows into the result.
+fn call_out<'a>(x: &'a u32) -> &'a u32 {
+    // PCG: bb0[3] post_main: Add Edge call out at bb0[3]: _3 before bb0[3]:PostOperands↓'?8 before bb0[3]:PostMain -> _2↓'?7
+    out(x)
+}
+
 fn main() {}

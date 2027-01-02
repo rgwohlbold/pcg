@@ -25,10 +25,10 @@ use crate::{
     rustc_interface::{
         BoundVariableKind, fn_def_args,
         hir::def_id::DefId,
-        infer::infer::TyCtxtInferExt,
+        infer::infer::{TyCtxtInferExt, resolve::OpportunisticRegionResolver},
         middle::{
             mir::{self, Location},
-            ty::{self, GenericArgsRef},
+            ty::{self, GenericArgsRef, TypeFoldable},
         },
         skip_normalization,
         span::{
@@ -1155,7 +1155,7 @@ impl<'tcx> DefinedFnCall<'tcx> {
 
     /// Normalizes `value` in the caller's typing environment, like
     /// [`Self::normalized_sig`].
-    pub(crate) fn normalize<'a, T: ty::TypeFoldable<ty::TyCtxt<'tcx>>>(
+    pub(crate) fn normalize<'a, T: TypeFoldable<ty::TyCtxt<'tcx>>>(
         &self,
         value: T,
         ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
@@ -1174,10 +1174,30 @@ impl<'tcx> DefinedFnCall<'tcx> {
         // Without this, `deeply_normalize` panics when it encounters region
         // variables that don't exist in the inference context. This is a hack;
         // we should find a better way to set up normalization.
-        for _ in ctxt.bc_ctxt().borrow_checker().iter_region_vids() {
-            infcx.next_region_var(RegionVariableOrigin::Misc(DUMMY_SP));
-        }
-        deeply_normalize(&infcx, param_env, value).map_err(|_| ())
+        let body_regions = ctxt
+            .bc_ctxt()
+            .borrow_checker()
+            .iter_region_vids()
+            .map(|_| infcx.next_region_var(RegionVariableOrigin::Misc(DUMMY_SP)))
+            .collect::<Vec<_>>();
+        let normalized = deeply_normalize(&infcx, param_env, value).map_err(|_| ())?;
+        // Normalizing an associated type with an impl instantiates the impl's
+        // lifetimes with new region variables and unifies them with regions of
+        // the body (see `normalize_keeping_regions`). Map them back, so that
+        // e.g. `fn(IterMut<'1, T>) -> <IterMut<'1, T> as Iterator>::Item`
+        // becomes `fn(IterMut<'1, T>) -> &'1 mut T`.
+        let mut resolver = OpportunisticRegionResolver::new(&infcx);
+        Ok(ty::fold_regions(ctxt.tcx(), normalized, |region, _| {
+            if !region.is_var() || body_regions.contains(&region) {
+                return region;
+            }
+            let resolved = region.fold_with(&mut resolver);
+            body_regions
+                .iter()
+                .copied()
+                .find(|body_region| body_region.fold_with(&mut resolver) == resolved)
+                .unwrap_or(region)
+        }))
     }
 }
 
