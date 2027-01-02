@@ -34,6 +34,18 @@ fn read_through_head() {
     }
 }
 
+// Reading `n1.val` expands `n1`, so the value that ends is the part `n1.next`,
+// while the edge that gives `n2` its contents back starts at `n1`.
+fn read_head() {
+    // PCG: bb0[20] pre_operands: Replace Edge n1↓'?13 -> (*_6) before bb0[17]:PreMain↓'?19 FUTURE by n1.next@Some.0↓'?13 -> (*_6) before bb0[17]:PreMain↓'?19 FUTURE
+    let mut n2 = Node { val: 2, next: None };
+    let n1 = Node {
+        val: 1,
+        next: Some(&mut n2),
+    };
+    let a = n1.val;
+}
+
 // `p` holds two references with the same lifetime.
 fn two_references() {
     let mut x = 1;

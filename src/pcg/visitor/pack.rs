@@ -28,7 +28,7 @@ use crate::{
     coupling::PcgCoupledEdgeKind,
     owned_pcg::RepackGuide,
     pcg::{
-        CapabilityKind, PcgNode, PcgRefLike,
+        CapabilityKind, MaybeHasLocation, PcgNode, PcgRefLike,
         obtain::{PlaceCollapser, PlaceObtainer},
     },
     rustc_interface::middle::{mir, ty},
@@ -324,12 +324,7 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 self.ctxt.bc_ctxt(),
             )?;
             self.add_expansions_of_ended_value(to_reference, &mut expansions, reason)?;
-            self.redirect_future_edges_to_stored_reference(
-                value,
-                borrow,
-                &conditions,
-                &mut expansions,
-            )?;
+            self.redirect_future_edges_to_stored_reference(borrow, &conditions, &mut expansions)?;
         }
         let given_back = stored
             .into_iter()
@@ -374,20 +369,20 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
         Ok(())
     }
 
-    /// The edges `value -> x|'b at FUTURE`, for a `borrow` of `x` stored in
-    /// `value`, state that `x` gets its contents back from `value`. Makes them
-    /// start at the reference that borrows `x`, of which `x` gets them back.
-    /// The edges for lifetimes other than the reference's start at other
-    /// projections of `value`'s place, which are expanded too if they hold
-    /// anything.
+    /// The edges `v -> x|'b at FUTURE`, for a `borrow` of `x` whose reference is
+    /// stored in a part of `v`'s place, state that `x` gets its contents back
+    /// from `v`. Makes them start at the reference, of which `x` gets them back.
+    /// `v` can already be expanded towards the reference: then the ended value
+    /// is a part of it. For lifetimes other than the reference's, `v` is another
+    /// projection, which is expanded as well if it holds anything.
     fn redirect_future_edges_to_stored_reference(
         &mut self,
-        value: LocalLifetimeProjection<'tcx>,
         borrow: &BorrowEdge<'tcx>,
         conditions: &ValidityConditions,
         expansions: &mut Vec<BorrowPcgEdge<'tcx>>,
     ) -> Result<(), PcgError> {
         let reason = "the contents of a borrowed place are given back by the stored reference";
+        let reference = borrow.assigned_ref();
         let future_edges = self
             .pcg
             .borrow
@@ -403,28 +398,29 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
                 let from = flow.long().with_base(base);
                 (flow.kind().is_future_from_borrow()
                     && flow.short().base() == borrow.blocked_place()
-                    && from.base() == value.base()
-                    && from.label() == value.label())
+                    && from.base().location() == borrow.holder()?.location()
+                    && from.base().place().is_prefix_of(reference.place()))
                 .then(|| (from, *flow, edge.to_owned_edge()))
             })
             .collect::<Vec<_>>();
         for (from, flow, edge) in future_edges {
-            let is_expanded = expansions
-                .iter()
-                .any(|expansion| expansion.blocks_node(from.into(), self.ctxt.bc_ctxt()));
-            if !is_expanded && !self.pcg.borrow.graph.is_held(from) {
-                continue;
+            let mut node = from;
+            while let Some(part) = self.expanded_part_towards(node, reference.place()) {
+                node = part;
             }
-            let (to_reference, node) = BorrowsGraph::expansions_to_part(
-                from,
-                borrow.assigned_ref().place(),
-                conditions,
-                self.ctxt.bc_ctxt(),
-            )?;
+            if self.pcg.borrow.graph.is_held(node) {
+                let to_reference;
+                (to_reference, node) = BorrowsGraph::expansions_to_part(
+                    node,
+                    reference.place(),
+                    conditions,
+                    self.ctxt.bc_ctxt(),
+                )?;
+                self.add_expansions_of_ended_value(to_reference, expansions, reason)?;
+            }
             if node == from {
                 continue;
             }
-            self.add_expansions_of_ended_value(to_reference, expansions, reason)?;
             let redirected = BorrowPcgEdge::new(
                 BorrowFlowEdge::new(node.into(), flow.short(), flow.kind()).into(),
                 edge.conditions().clone(),
@@ -434,6 +430,27 @@ impl<'pcg, 'a: 'pcg, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx> + DebugCtxt>
             )?;
         }
         Ok(())
+    }
+
+    /// The part of `node` that `part` is a part of, if `node` is expanded.
+    fn expanded_part_towards(
+        &self,
+        node: LocalLifetimeProjection<'tcx>,
+        part: Place<'tcx>,
+    ) -> Option<LocalLifetimeProjection<'tcx>> {
+        self.pcg.borrow.graph.edges().find_map(|edge| {
+            let BorrowPcgEdgeKind::BorrowPcgExpansion(BorrowPcgExpansion::LifetimeProjection(
+                expansion,
+            )) = edge.kind
+            else {
+                return None;
+            };
+            expansion
+                .expansion()
+                .iter()
+                .find(|next| expansion.base == node && next.base().place().is_prefix_of(part))
+                .copied()
+        })
     }
 
     /// Whether `edge` is an expansion to fold on removal because its parts hold
