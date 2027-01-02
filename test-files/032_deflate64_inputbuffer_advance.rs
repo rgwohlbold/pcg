@@ -13,6 +13,9 @@ impl<'a> InputBuffer<'a> {
     fn advance(&mut self, buf: usize) {
         // *(*self).buffer should be R because `buffer` is a shared reference
         // PCG: bb1[3] post_main: *(*self).buffer: R
+        // `self` is used again after the write, so it gets its contents back
+        // from `*self`, although `self` itself is an owned place.
+        // PCG: bb1[4] pre_main: Add Edge *self↓'?10 FUTURE -> self↓'?10 FUTURE
         self.buffer = &self.buffer[buf..];
         self.read_bytes += buf;
     }
