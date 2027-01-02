@@ -486,7 +486,7 @@ impl<'pcg, 'a: 'pcg, 'tcx> JoinOwnedData<'a, 'pcg, 'tcx, &'pcg mut LocalExpansio
         };
         match (self_cap, other_cap) {
             (capability_gte!(Read), CapabilityKind::Read) => {
-                copy_read_capabilities(other.capabilities, self.capabilities, place, ctxt);
+                self.capabilities.insert(place, CapabilityKind::Read, ctxt);
                 Ok(vec![])
             }
             (CapabilityKind::Read, CapabilityKind::Write) => {
@@ -607,18 +607,5 @@ impl<'tcx> LocalExpansions<'tcx> {
                 false
             }
         })
-    }
-}
-
-fn copy_read_capabilities<'a, 'tcx: 'a>(
-    cap_source: &impl PlaceCapabilitiesInterface<'tcx>,
-    cap_target: &mut impl PlaceCapabilitiesInterface<'tcx>,
-    place: Place<'tcx>,
-    ctxt: impl HasBorrowCheckerCtxt<'a, 'tcx>,
-) {
-    cap_target.insert(place, CapabilityKind::Read, ctxt);
-    for (p, c) in cap_source.capabilities_for_strict_postfixes_of(place) {
-        pcg_validity_assert!(c.is_read());
-        cap_target.insert(p, c, ctxt);
     }
 }
