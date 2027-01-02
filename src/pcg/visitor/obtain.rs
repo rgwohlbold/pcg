@@ -307,10 +307,14 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
+    /// Removes `edge`. `returned_by_wand` says whether it is an expansion whose
+    /// parts hold what a removed call's wand gave back (see
+    /// [`BorrowsGraph::should_fold_on_remove`]).
     #[tracing::instrument(skip(self, edge))]
     pub(crate) fn remove_edge_and_perform_associated_state_updates(
         &mut self,
         edge: &BorrowPcgEdge<'tcx>,
+        returned_by_wand: bool,
         context: &str,
     ) -> Result<(), PcgError> {
         if let BorrowPcgEdgeKind::Deref(deref) = edge.kind() {
@@ -349,12 +353,11 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
                 .into(),
             )?;
         }
-        if self
-            .pcg
-            .borrow
-            .graph
-            .should_fold_on_remove(edge.kind(), self.ctxt.bc_ctxt())
-        {
+        if self.pcg.borrow.graph.should_fold_on_remove(
+            edge.kind(),
+            returned_by_wand,
+            self.ctxt.bc_ctxt(),
+        ) {
             self.record_and_apply_action(
                 BorrowPcgAction::fold_lifetime_projection(
                     edge.clone(),

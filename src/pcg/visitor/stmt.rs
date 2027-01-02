@@ -119,7 +119,9 @@ impl<'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'_, 'a, 'tcx, Ctxt> 
                             break;
                         };
                         self.place_obtainer()
-                            .remove_edge_and_perform_associated_state_updates(&edge, "Assign")?;
+                            .remove_edge_and_perform_associated_state_updates(
+                                &edge, false, "Assign",
+                            )?;
                         removed_edges.push(edge);
                     }
                 }

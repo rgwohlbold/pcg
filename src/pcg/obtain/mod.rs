@@ -542,7 +542,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             if self
                 .borrows_state()
                 .graph
-                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                .should_fold_on_remove(edge.kind(), false, ctxt.bc_ctxt())
             {
                 self.apply_action(
                     BorrowPcgAction::fold_lifetime_projection(
@@ -600,7 +600,7 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
             if self
                 .borrows_state()
                 .graph
-                .should_fold_on_remove(edge.kind(), ctxt.bc_ctxt())
+                .should_fold_on_remove(edge.kind(), false, ctxt.bc_ctxt())
             {
                 self.apply_action(
                     BorrowPcgAction::fold_lifetime_projection(
