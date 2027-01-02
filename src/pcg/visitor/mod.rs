@@ -7,6 +7,7 @@ use crate::{
         edge::{
             aggregate::AggregateEdge,
             borrow_flow::{BorrowFlowEdge, BorrowFlowEdgeKind},
+            kind::BorrowPcgEdgeKind,
         },
         region_projection::{LifetimeProjection, PcgLifetimeProjectionLike, PlaceOrConst},
         visitor::generalized_lifetime_occurrences,
@@ -33,7 +34,7 @@ use crate::{
 
 use crate::utils::{
     AnalysisLocation, DataflowCtxt, HasCompilerCtxt, Place, SnapshotLocation,
-    maybe_old::MaybeLabelledPlace, visitor::FallableVisitor,
+    maybe_old::MaybeLabelledPlace, place::maybe_remote::MaybeRemotePlace, visitor::FallableVisitor,
 };
 
 use super::{AnalysisObject, EvalStmtPhase, Pcg, PcgNode, PcgRefLike};
@@ -141,16 +142,15 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         // node of the borrow graph. Once only its future node is left, e.g.
         // when a loop abstraction that blocked it is removed, it stays future.
         let borrow_places = self.pcg.borrow.graph.places(self.ctxt.bc_ctxt());
+        let places = self.sources_of_future_nodes(
+            leaf_future_node_places
+                .into_iter()
+                .filter(|place| self.is_restorable(*place, &borrow_places)),
+            |place| self.is_restorable(place, &borrow_places),
+        );
         let mut restored = false;
-        for place in leaf_future_node_places {
-            if (place.as_owned_place(self.ctxt).is_some() || borrow_places.contains(&place))
-                && self.pcg.is_expansion_leaf(place, self.ctxt)
-                && !self
-                    .ctxt
-                    .bc()
-                    .is_directly_blocked(place, self.location(), self.ctxt.bc_ctxt())
-                && self.pcg.capability_of(place, self.ctxt).is_none()
-            {
+        for place in places {
+            if self.is_restorable(place, &borrow_places) {
                 // An owned place gets the capability of its initialisation
                 // state, which after a join can be uninitialised on a path
                 // where the place was not lent, e.g. assigned in one branch
@@ -239,6 +239,80 @@ impl<'pcg, 'a, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>> PcgVisitor<'pcg, 'a, 'tcx
         self.ctxt
             .bc()
             .outlives_generalized(sup, sub, self.location())
+    }
+
+    /// Whether `place` can get its capability back: it has none, and is neither
+    /// expanded nor borrowed. `borrow_places` are the places of the borrow graph.
+    fn is_restorable(&self, place: Place<'tcx>, borrow_places: &HashSet<Place<'tcx>>) -> bool {
+        (place.as_owned_place(self.ctxt).is_some() || borrow_places.contains(&place))
+            && self.pcg.is_expansion_leaf(place, self.ctxt)
+            && !self
+                .ctxt
+                .bc()
+                .is_directly_blocked(place, self.location(), self.ctxt.bc_ctxt())
+            && self.pcg.capability_of(place, self.ctxt).is_none()
+    }
+
+    /// Replaces each of `places` by the places accepted by `is_restorable` whose
+    /// future nodes its own future nodes get their contents from, transitively.
+    /// Once `places` are borrowed in a chain, e.g. `n2 = Node { next: Some(&mut
+    /// n1) }; n3 = Node { next: Some(&mut n2) }`, `n2` has to get its contents
+    /// back before it can give back those of `n1`.
+    fn sources_of_future_nodes(
+        &self,
+        places: impl Iterator<Item = Place<'tcx>>,
+        is_restorable: impl Fn(Place<'tcx>) -> bool,
+    ) -> HashSet<Place<'tcx>> {
+        let future_edges = self
+            .pcg
+            .borrow
+            .graph
+            .edges()
+            .filter_map(|edge| {
+                let BorrowPcgEdgeKind::BorrowFlow(flow) = edge.kind else {
+                    return None;
+                };
+                let PlaceOrConst::Place(MaybeRemotePlace::Local(base)) = flow.long().base() else {
+                    return None;
+                };
+                let source = flow.long().with_base(base);
+                (source.is_future() && flow.short().is_future()).then_some((source, flow.short()))
+            })
+            .collect::<Vec<_>>();
+        let mut sources = HashSet::default();
+        let mut visited = HashSet::default();
+        let mut todo = places.collect::<Vec<_>>();
+        while let Some(place) = todo.pop() {
+            if !visited.insert(place) {
+                continue;
+            }
+            let mut nodes = future_edges
+                .iter()
+                .map(|(_, target)| *target)
+                .filter(|target| target.base().as_current_place() == Some(place))
+                .collect::<Vec<_>>();
+            let mut visited_nodes = HashSet::default();
+            let mut is_source = true;
+            while let Some(node) = nodes.pop() {
+                if !visited_nodes.insert(node) {
+                    continue;
+                }
+                for (source, _) in future_edges.iter().filter(|(_, target)| *target == node) {
+                    if let Some(source_place) = source.base().as_current_place()
+                        && source_place != place
+                        && is_restorable(source_place)
+                    {
+                        is_source = false;
+                        todo.push(source_place);
+                    }
+                    nodes.push(*source);
+                }
+            }
+            if is_source {
+                sources.insert(place);
+            }
+        }
+        sources
     }
 
     /// Connects `source_proj` to each lifetime projection of `target` that its

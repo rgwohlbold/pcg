@@ -165,7 +165,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         }
         Ok(())
     }
-    fn update_unblocked_node_capabilities_and_remove_placeholder_projections(
+    pub(super) fn update_unblocked_node_capabilities_and_remove_placeholder_projections(
         &mut self,
         edge: &BorrowPcgEdgeKind<'tcx>,
     ) -> Result<(), PcgError> {
@@ -455,11 +455,11 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
         Ok(())
     }
 
-    /// Removes `expansions`, added to give back a borrow by the reference
-    /// stored in a part of a place, deepest first. The reference's projection
-    /// holds nothing once the borrow is given back, so the removals return
+    /// Removes `expansions`, added to give back borrows by the references
+    /// stored in parts of a place, deepest first. A reference's projection
+    /// holds nothing once its borrow is given back, so the removals return
     /// nothing; the borrows that the other parts block move back to the base.
-    fn remove_expansions_to_stored_reference(
+    pub(super) fn remove_expansions_to_stored_reference(
         &mut self,
         expansions: &[BorrowPcgEdge<'tcx>],
         context: &str,
@@ -505,7 +505,7 @@ impl<'state, 'a: 'state, 'tcx: 'a, Ctxt: DataflowCtxt<'a, 'tcx>>
     /// place's value to apply those removals. Such a place is not weakened
     /// while it is in use, see
     /// [`Self::finish_weakening_places_with_dead_lifetime_projections`].
-    fn weaken_places_with_dead_lifetime_projections(
+    pub(super) fn weaken_places_with_dead_lifetime_projections(
         &mut self,
         edge: &BorrowPcgEdgeKind<'tcx>,
     ) -> Result<(), PcgError> {
