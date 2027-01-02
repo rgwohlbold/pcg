@@ -659,7 +659,15 @@ pub(crate) trait PlaceCollapser<'a, 'tcx: 'a>:
                 self.borrows_state().validity_conditions.clone(),
             );
             self.apply_action(
-                BorrowPcgAction::add_edge(edge, "create_aggregate_lifetime_projections").into(),
+                BorrowPcgAction::add_edge(edge.clone(), "create_aggregate_lifetime_projections")
+                    .into(),
+            )?;
+            self.apply_action(
+                BorrowPcgAction::fold_lifetime_projection(
+                    edge,
+                    "create_aggregate_lifetime_projections",
+                )
+                .into(),
             )?;
         }
         Ok(())
